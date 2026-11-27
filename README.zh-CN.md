@@ -1,5 +1,19 @@
 # Rakazo
 
+## 我们的 Mod
+
+本仓库的 `main` 是在上游 Rakazo 功能基础上持续维护的风味版，主要增加：
+
+- **官方 Mistral Vibe CLI 接入**：保留 Rakazo 完整工具执行、审批、历史和恢复流程。
+- **任务理解防刷屏**：以真实发送回执确认开场，不在每次工具续接时重复发送。
+- **长任务中途回复**：接收新消息、刷新指令并继续原任务，不重复已执行动作。
+- **浏览器扩展持久化**：按 profile 保存安装记录，普通重启后恢复，保留原浏览器数据。
+- **思考与正文分离、回执可靠恢复**：保留完整已提供历史、工具归属与执行结果。
+
+详细说明及 Vibe 配置见 [FLAVOR.md](FLAVOR.md)。验证通过的新功能直接合入 `main`，`production-custom` 同步已审核代码，版本标签保留具体快照。
+
+---
+
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
 [![GitHub stars](https://img.shields.io/github/stars/elie222/rakazo?labelColor=black&style=for-the-badge&color=2563EB)](https://github.com/elie222/rakazo/stargazers)

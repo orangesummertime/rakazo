@@ -52,6 +52,12 @@ import {
   unresolvedTurnCheckpointCalls,
   withoutSavedMeetingResult,
 } from "../../runs/turn/turn-checkpoint.js";
+import { acknowledgementFirst } from "../../runtime/owner/acknowledgement-first.js";
+import {
+  RUNTIME_EVIDENCE_GUIDANCE,
+  runtimeEvidencePrompt,
+} from "../../runtime/owner/evidence-context.prompt.js";
+import { loadGlobalRules } from "../../runtime/owner/global-rules.js";
 import { neutralizeSpeakerLabels } from "../context/history-speakers.js";
 import type { RuntimeContextDecision } from "../context/runtime-context.js";
 import { createRuntimeContextPolicy } from "../context/runtime-context.js";
@@ -60,6 +66,7 @@ import { attachRejectedRequests, rejectedRequestsOf } from "../provider-request-
 import { fallbackSystemPrompt } from "../runtime.prompt.js";
 import { withoutThinkingFrom } from "../thinking-signatures.js";
 import { estimatePiImageTokens } from "./pi-image-context.js";
+import { cancelModelRun, releaseModelRun, withModelRun } from "./pi-model-run-scope.js";
 import {
   ANSWERED_ON_RESUME,
   buildTurnCheckpoint,
@@ -189,7 +196,9 @@ export class PiAgentRuntime implements AgentRuntime {
 
   async abort(runId: string): Promise<void> {
     const active = running.get(runId);
+    const cancellation = cancelModelRun(runId);
     active?.controller.abort();
+    await cancellation;
     await active?.work;
   }
 
@@ -203,7 +212,7 @@ export class PiAgentRuntime implements AgentRuntime {
       [Symbol.asyncIterator]() {
         return this;
       },
-      next: () => events.next(),
+      next: () => withModelRun(request, () => events.next()),
       return: () => {
         // An async generator queues return() behind a pending next(). Abort
         // immediately so a quiet model request can settle that pending read.
@@ -327,7 +336,48 @@ export class PiAgentRuntime implements AgentRuntime {
           modelResponses: 0,
         };
         resumeHost = host;
-        const allTools = toAgentTools(toolDefs, host);
+        const acknowledgementCheckpoint = request.turnCheckpoint
+          ? (JSON.parse(request.turnCheckpoint) as {
+              acknowledgementState?: { version: 1; pending: boolean };
+              messages?: Array<{
+                role?: string;
+                toolName?: string;
+                isError?: boolean;
+                details?: { error?: unknown; ok?: boolean; posted?: boolean; note?: string };
+                content?: Array<{ type?: string; text?: string }>;
+              }>;
+            })
+          : undefined;
+        let acknowledgementSaved = acknowledgementCheckpoint?.acknowledgementState;
+        // Legacy checkpoints predate the state field. A successful real message_user
+        // result proves the task's opening acknowledgement already reached the chat.
+        if (
+          !acknowledgementSaved &&
+          acknowledgementCheckpoint?.messages?.some(
+            (message) =>
+              message.role === "toolResult" &&
+              message.toolName === "message_user" &&
+              !message.isError &&
+              message.details?.error == null &&
+              message.details?.ok !== false &&
+              message.details?.posted !== false &&
+              !/not posted/i.test(message.details?.note ?? "") &&
+              !message.content?.some(
+                (part) =>
+                  part.type === "text" &&
+                  /"error"\s*:|This update was not posted/i.test(part.text ?? ""),
+              ),
+          )
+        )
+          acknowledgementSaved = { version: 1, pending: false };
+        const acknowledgement = acknowledgementFirst(
+          request.instructions || "",
+          toolDefs.some((tool) => tool.name === "message_user"),
+          acknowledgementSaved,
+          signal,
+          !request.allowSilentEmpty,
+        );
+        const allTools = toAgentTools(toolDefs, host).map((tool) => acknowledgement.wrap(tool));
         const toolsByAgentName = agentToolDefinitions(toolDefs);
         // Replayed calls to tools the model no longer has say so in their results.
         const offeredToolNames = new Set(allTools.map((tool) => tool.name));
@@ -337,6 +387,23 @@ export class PiAgentRuntime implements AgentRuntime {
         );
         let tools = allTools;
         const seenSteeringIds: string[] = [];
+        const bufferedSteering: AgentSteeringMessage[] = [];
+        let checkingSteering: Promise<boolean> | undefined;
+        host.hasPendingSteering = async () => {
+          if (bufferedSteering.length > 0) return true;
+          if (!request.claimSteering || signal.aborted) return false;
+          if (!checkingSteering) {
+            checkingSteering = (async () => {
+              const incoming = await request.claimSteering!([...seenSteeringIds]);
+              seenSteeringIds.push(...incoming.map((item) => item.id));
+              bufferedSteering.push(...incoming);
+              return bufferedSteering.length > 0;
+            })().finally(() => {
+              checkingSteering = undefined;
+            });
+          }
+          return checkingSteering;
+        };
         const initialSteering = request.claimSteering ? await request.claimSteering([]) : [];
         let hasCurrentImages = Boolean(
           request.currentRunRequiresImageInput ||
@@ -397,10 +464,10 @@ export class PiAgentRuntime implements AgentRuntime {
             ? `${prompt}\n\nAdditional user context:\n${initialSteering.map(text).join("\n")}`
             : prompt;
         const initialPrompt = promptWithSteering((item) => item.text);
-        const systemPrompt =
-          restored?.systemPrompt ??
-          (request.instructions ||
-            fallbackSystemPrompt(toolDefs.some((tool) => tool.name === "computer_observe")));
+        let systemPrompt =
+          request.instructions ||
+          restored?.systemPrompt ||
+          fallbackSystemPrompt(toolDefs.some((tool) => tool.name === "computer_observe"));
         const thinkingLevel = thinkingLevelFor(model, request.model.thinkingLevel);
         let piSession: PiSessionHandle | undefined;
         // Never write an unscoped transcript. Production requests carry userId;
@@ -440,6 +507,8 @@ export class PiAgentRuntime implements AgentRuntime {
             credentialScope: target.credentials?.accessToken ?? target.apiKey,
             imageTokens: estimatePiImageTokens,
           });
+        // Metadata grows at the tail, never by rewriting a prefix bound to signed thinking.
+        let lastRuntimeEvidence = runtimeEvidencePrompt(history);
         let sentContext: { context: Context; sourceLength: number } | undefined;
         const prepareContext = (ctx: Context, m: Model<Api>) => {
           const prepared = contextPolicy.prepareContext(ctx, m);
@@ -650,7 +719,7 @@ export class PiAgentRuntime implements AgentRuntime {
             ...allTools.filter(
               (tool) => mode === "computer" || !COMPUTER_MODE_TOOLS.has(tool.label),
             ),
-            transition,
+            acknowledgement.wrap(transition),
           ];
         };
         tools = modeTools();
@@ -664,6 +733,39 @@ export class PiAgentRuntime implements AgentRuntime {
               mode === "computer",
             );
         }
+        const steeringMessages = (steering: AgentSteeringMessage[]): Message[] => {
+          if (steering.some((item) => item.origin === "user")) acknowledgement.newUserMessage();
+          for (const item of steering) {
+            if (!seenSteeringIds.includes(item.id)) seenSteeringIds.push(item.id);
+          }
+          for (const item of steering) {
+            representedHistoryIds.add(item.messageId);
+            turnMessageIds.add(item.messageId);
+          }
+          if (steering.some((item) => item.images?.length && !item.imageFileFallback))
+            hasCurrentImages = true;
+          const messages = steering.map((item): Message => {
+            const images = toPiImages(item.images);
+            const text =
+              item.origin === "user"
+                ? midTaskMessagePrompt(
+                    steeringText(item),
+                    toolDefs.some((tool) => tool.name === "message_user"),
+                  )
+                : midTaskMessageFromPrompt(steeringText(item), item.origin);
+            return {
+              role: "user",
+              content: images.length ? [{ type: "text", text }, ...images] : text,
+              timestamp: Date.now(),
+            };
+          });
+          // Ordered with the turn's other events, so the run can treat it as a turn boundary.
+          queue.push({
+            type: "steered",
+            fromRunUser: steering.some((item) => item.origin === "user"),
+          });
+          return messages;
+        };
         const toolCallIds = runToolCallIds(history as Message[], host.providerToolCallIds);
         agent = new Agent({
           sessionId: conversationSessionId(request.threadId, request.botId),
@@ -690,7 +792,15 @@ export class PiAgentRuntime implements AgentRuntime {
               host.pendingShells,
               turn,
               turnSignal,
+              host.hasPendingSteering,
             );
+            if (checkingSteering) await checkingSteering;
+            if (bufferedSteering.length > 0 && !turnSignal?.aborted) {
+              // finishTurn precedes the agent loop's continuation decision. Queue the
+              // real messages now so the loop cannot stop before prepareNextTurn runs.
+              for (const message of steeringMessages(bufferedSteering.splice(0)))
+                agent.steer(message);
+            }
             // Between steps a stopping process hands the turn back, so the next process resumes
             // here instead of repeating a step cut off at the drain limit. A running shell's
             // output would only reach this process, so the turn keeps going until it is read.
@@ -734,6 +844,46 @@ export class PiAgentRuntime implements AgentRuntime {
             if (finishedShells)
               agent.steer({ role: "user", content: finishedShells, timestamp: Date.now() });
           },
+          prepareRequest: async (turn) => {
+            if (request.refreshInstructions) systemPrompt = await request.refreshInstructions();
+            acknowledgement.refresh(systemPrompt);
+            const globalRules = await loadGlobalRules();
+            const openingInstruction = acknowledgement.instruction();
+            const requestSystemPrompt =
+              systemPrompt +
+              RUNTIME_EVIDENCE_GUIDANCE +
+              globalRules +
+              (openingInstruction ? `\n\n${openingInstruction}` : "");
+            const first = turn.context.messages[0];
+            if (first?.role === "system" && first.content !== requestSystemPrompt) {
+              // A real profile/rule edit changes the prefix. Retain the conversation,
+              // but do not replay signatures made against the previous instructions.
+              turn.context.messages = withoutThinkingFrom(turn.context.messages, 0);
+              agent.state.messages = withoutThinkingFrom(agent.state.messages, 0);
+            }
+            const currentFirst = turn.context.messages[0];
+            if (currentFirst?.role === "system") currentFirst.content = requestSystemPrompt;
+            else
+              turn.context.messages.unshift({
+                role: "system",
+                content: requestSystemPrompt,
+                timestamp: 0,
+              });
+            const stateFirst = agent.state.messages[0];
+            if (stateFirst?.role === "system") stateFirst.content = requestSystemPrompt;
+            const evidence = runtimeEvidencePrompt(turn.context.messages);
+            if (evidence && evidence !== lastRuntimeEvidence) {
+              const metadata = {
+                role: "user" as const,
+                content: [{ type: "text" as const, text: evidence }],
+                timestamp: Date.now(),
+              };
+              turn.context.messages.push(metadata);
+              if (!agent.state.messages.includes(metadata)) agent.state.messages.push(metadata);
+              lastRuntimeEvidence = evidence;
+            }
+            return { context: turn.context };
+          },
           prepareNextTurnWithContext: async (turn, turnSignal) => {
             const update = computer
               ? {
@@ -753,6 +903,9 @@ export class PiAgentRuntime implements AgentRuntime {
                 }
               : undefined;
             if (!request.claimSteering) return update;
+            // The turn is ending at a terminating result that aborted the agent; no
+            // model request would answer a follow-up claimed now, and a completed run
+            // deletes its claimed steering. Leave the message queued for the next run.
             if (
               turnSignal?.aborted ||
               isTurnEndingAfterToolBatch({
@@ -762,35 +915,13 @@ export class PiAgentRuntime implements AgentRuntime {
               })
             )
               return update;
-            const steering = await request.claimSteering([...seenSteeringIds]);
+            if (checkingSteering) await checkingSteering;
+            const steering = [
+              ...bufferedSteering.splice(0),
+              ...(await request.claimSteering([...seenSteeringIds])),
+            ];
             if (steering.length === 0) return update;
-            seenSteeringIds.push(...steering.map((item) => item.id));
-            for (const item of steering) {
-              representedHistoryIds.add(item.messageId);
-              turnMessageIds.add(item.messageId);
-            }
-            if (steering.some((item) => item.images?.length && !item.imageFileFallback))
-              hasCurrentImages = true;
-            const messages = steering.map((item): Message => {
-              const images = toPiImages(item.images);
-              const text =
-                item.origin === "user"
-                  ? midTaskMessagePrompt(
-                      steeringText(item),
-                      toolDefs.some((tool) => tool.name === "message_user"),
-                    )
-                  : midTaskMessageFromPrompt(steeringText(item), item.origin);
-              return {
-                role: "user",
-                content: images.length ? [{ type: "text", text }, ...images] : text,
-                timestamp: Date.now(),
-              };
-            });
-            // Ordered with the turn's other events, so the run can treat it as a turn boundary.
-            queue.push({
-              type: "steered",
-              fromRunUser: steering.some((item) => item.origin === "user"),
-            });
+            const messages = steeringMessages(steering);
             // Returned rather than steered: Pi polls its steering queue once per turn before
             // this hook runs, and skips the poll after it when that one found a message, such
             // as a finished shell's output. Returned messages always go into the next request.
@@ -818,6 +949,7 @@ export class PiAgentRuntime implements AgentRuntime {
             restoringCalls,
             tools,
             pendingToolCallId,
+            acknowledgementState: acknowledgement.snapshot(),
             toolCallCount: host.toolCallBudget.count,
             computerMode,
             mainModelConfig: mode === "main" ? activeStreamTarget.config : mainTarget.config,
@@ -1049,6 +1181,14 @@ export class PiAgentRuntime implements AgentRuntime {
               }
             }
             limitContinuation = undefined;
+            if (
+              (text || streamedThisMessage) &&
+              !messageHasToolCall(event.message) &&
+              !cutBy &&
+              !providerFailureText(event.message) &&
+              event.message.stopReason !== "aborted"
+            )
+              queue.push({ type: "assistant_text_end" });
             if (cutBy) {
               limitContinuation = cutBy === "limit" ? { tail, start: streamed.length } : undefined;
               joinCutReply = { tail, held: "", requested: cutBy === "limit" };
@@ -1405,6 +1545,7 @@ export class PiAgentRuntime implements AgentRuntime {
     } finally {
       controller.abort();
       await work;
+      await releaseModelRun(request.runId);
       if (running.get(request.runId) === active) running.delete(request.runId);
     }
   }

@@ -3,6 +3,7 @@ import type { Message, ToolCall } from "@earendil-works/pi-ai";
 import type { AgentRunModel } from "@rakazo/adapter-kit";
 import { TRANSCRIPT_RESULT_OMITTED } from "../../meetings/meeting-chat.prompt.js";
 import { READ_MEETING_TRANSCRIPT } from "../../meetings/meeting-chat.tool-definition.js";
+import type { AcknowledgementState } from "../../runtime/owner/acknowledgement-first.js";
 import { withoutThinkingFrom } from "../../runtime/thinking-signatures.js";
 
 export interface ComputerModeSelection {
@@ -23,6 +24,7 @@ export interface ComputerModeCheckpoint {
 /** Internal, versioned transcript; never a client event payload. */
 export interface TurnCheckpoint {
   version: 1;
+  acknowledgementState?: AcknowledgementState;
   /** Credential-free role state; absent on legacy checkpoints. */
   computerMode?: ComputerModeCheckpoint;
   provider: string;

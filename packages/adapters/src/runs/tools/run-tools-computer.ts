@@ -650,6 +650,7 @@ export const computerTools: ToolHandlers = {
         ),
         {
           secrets: ctx.secrets,
+          shouldYield: observer?.hasPendingSteering,
           onOutput: (snapshot) => {
             const output = commandOutput(snapshot, true);
             if (output) publishRunning(output);

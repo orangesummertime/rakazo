@@ -240,7 +240,15 @@ export async function resolveToolRequest(
   const sameCatalogTarget = Boolean(
     nextCatalog && catalogApprovalMatchesLiveRoute(nextCatalog, liveRoute),
   );
-  if (nextApprovedTool && nextApprovedTool !== name && !sameBoundResource && !sameCatalogTarget) {
+  // Chat progress is not a competing business effect and must remain available
+  // while an approved effect waits for replay. Do not consume or alter that approval.
+  if (
+    nextApprovedTool &&
+    name !== "message_user" &&
+    nextApprovedTool !== name &&
+    !sameBoundResource &&
+    !sameCatalogTarget
+  ) {
     return refusal(
       "approved_request_not_replayed",
       `Approved request ${nextApprovedTool} must be replayed before ${name}.`,
@@ -453,21 +461,25 @@ export async function prepareToolRequest(
         "user_computer_unavailable",
         "The user's computer is not available in this run.",
       );
-    // Routines and webhooks reach no one's computer, including through a run they were handed to.
+    // Routine-scoped consent does not cover outside content injected into that routine.
+    // This is distinct from an authenticated owner's chat receiving a routine update.
     if (
-      await deps.prisma.steeringMessage.findFirst({
+      ctx.source.ownerComputerRoutine &&
+      (await deps.prisma.steeringMessage.findFirst({
         where: {
           runId: ctx.runId,
           claimedAt: { not: null },
           originTrigger: { in: ["routine", "webhook"] },
         },
         select: { id: true },
-      })
+      }))
     )
       return refusal(
         "user_computer_unavailable",
         "The user's computer is not available in this run.",
       );
+    // The authenticated owner-run check above remains authoritative. A queued routine
+    // message must not revoke the owner's device access for the rest of their run.
   }
   // The card shows and the effect stores the events in their short form, so padding can't hide one.
   if ((name === "schedule_create" || name === "schedule_update") && "on" in args) {

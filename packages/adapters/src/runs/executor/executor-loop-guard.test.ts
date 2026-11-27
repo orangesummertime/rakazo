@@ -49,7 +49,7 @@ function clickBatch(size: number, request: number, vary = true) {
 
 function toolResultTexts(messages: Array<Record<string, unknown>>): string[] {
   return messages
-    .filter((message) => message.role === "tool")
+    .filter((message) => message.role === "tool" && message.tool_call_id !== "fixture-opening")
     .map((message) =>
       typeof message.content === "string" ? message.content : JSON.stringify(message.content),
     );
@@ -70,11 +70,46 @@ async function runLoop(
   vi.stubEnv("RAKAZO_LOCAL_VISION_MODELS", "example-model");
   vi.stubEnv("RAKAZO_LOCAL_CONTEXT_WINDOW", "120000");
   const requests: Array<{ messages: Array<Record<string, unknown>> }> = [];
+  const published: Array<{ blocks: unknown[] }> = [];
+  let openingSent = false;
   const server = createServer((request, response) => {
     void (async () => {
       const chunks: Buffer[] = [];
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
-      requests.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+      const payload = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      if (!openingSent) {
+        openingSent = true;
+        const event = {
+          choices: [
+            {
+              index: 0,
+              delta: {
+                role: "assistant",
+                tool_calls: [
+                  {
+                    index: 0,
+                    id: "fixture-opening",
+                    type: "function",
+                    function: {
+                      name: "message_user",
+                      arguments: JSON.stringify({
+                        message: "I will inspect the fixture and carry out the requested steps.",
+                      }),
+                    },
+                  },
+                ],
+              },
+              finish_reason: null,
+            },
+          ],
+        };
+        response.writeHead(200, { "content-type": "text/event-stream" });
+        response.end(
+          `data: ${JSON.stringify(event)}\n\ndata: ${JSON.stringify({ choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }] })}\n\ndata: [DONE]\n\n`,
+        );
+        return;
+      }
+      requests.push(payload);
       const n = requests.length;
       const chunk = (delta: object, finish: string | null = null) =>
         `data: ${JSON.stringify({ id: `fixture-${n}`, choices: [{ index: 0, delta, finish_reason: finish }] })}\n\n`;
@@ -244,6 +279,10 @@ async function runLoop(
       })),
     },
     message: {
+      create: vi.fn(async ({ data }: { data: { blocks: unknown[] } }) => {
+        published.push(data);
+        return { id: `published-${published.length}`, ...data };
+      }),
       findMany: vi.fn(async () => [
         {
           id: "message-1",
@@ -363,9 +402,15 @@ async function runLoop(
   const finalBlocks = (
     finalizeRun.mock.calls as unknown as Array<[{ blocks?: unknown[] }]>
   ).flatMap(([call]) => call.blocks ?? []);
-  const finalText = finalBlocks
+  const savedText = finalBlocks
     .map((block) => (block as { kind: string; text?: string }).text ?? "")
     .join("");
+  const lastPublishedText =
+    published
+      .at(-1)
+      ?.blocks.map((block) => (block as { text?: string }).text ?? "")
+      .join("") ?? "";
+  const finalText = savedText || lastPublishedText;
   return { requests, act, finalizeRun, finalText, enqueue };
 }
 
@@ -524,8 +569,9 @@ describe("one tool getting the same answer through the run loop", () => {
       ],
     }));
 
-    expect(run.requests.length).toBeGreaterThanOrEqual(25);
-    expect(run.requests.length).toBeLessThanOrEqual(26);
+    // The published opening already contributed one identical message_user result.
+    expect(run.requests.length).toBeGreaterThanOrEqual(24);
+    expect(run.requests.length).toBeLessThanOrEqual(25);
     expect(run.finalText).toMatch(
       /^I got stuck calling Message user with the same result 25 times in a row/,
     );

@@ -121,7 +121,11 @@ export function openAiCompatibleModel(
             supportsReasoningEffort: reasoning,
             thinkingFormat: "openai",
           },
-          thinkingLevelMap: reasoning ? { ...REASONING_THINKING_LEVELS } : { off: "none" },
+          thinkingLevelMap: reasoning
+            ? id === "deepseek-v4-1-flash-1017" && new URL(baseUrl).hostname === "api.mistral.ai"
+              ? { off: "none", minimal: null, medium: null, xhigh: "xhigh", max: "max" }
+              : { ...REASONING_THINKING_LEVELS }
+            : { off: "none" },
         }),
     input: inputModalities(acceptsImages),
     cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
@@ -185,6 +189,17 @@ function openAiCompatibleProvider(
         api(model.api).stream(model, context, {
           ...options,
           fetch: createOpenAiCompatibleFetch(options?.fetch, undefined, streamPolicy),
+          onPayload: async (payload, sentModel) => {
+            const updated = await options?.onPayload?.(payload, sentModel);
+            const outgoing = updated ?? payload;
+            if (
+              sentModel.api === "openai-completions" &&
+              new URL(sentModel.baseUrl).hostname === "api.mistral.ai"
+            ) {
+              return rakazoMistralHistoryPayload(outgoing).payload;
+            }
+            return outgoing;
+          },
         }),
       ),
     streamSimple: (model, context, options) =>
@@ -193,6 +208,17 @@ function openAiCompatibleProvider(
         api(model.api).streamSimple(model, context, {
           ...options,
           fetch: createOpenAiCompatibleFetch(options?.fetch, undefined, streamPolicy),
+          onPayload: async (payload, sentModel) => {
+            const updated = await options?.onPayload?.(payload, sentModel);
+            const outgoing = updated ?? payload;
+            if (
+              sentModel.api === "openai-completions" &&
+              new URL(sentModel.baseUrl).hostname === "api.mistral.ai"
+            ) {
+              return rakazoMistralHistoryPayload(outgoing).payload;
+            }
+            return outgoing;
+          },
         }),
       ),
   };
@@ -324,6 +350,14 @@ export function createOpenAiCompatibleFetch(
     const transport = fetchPairedWithDispatcher(baseFetch);
     try {
       const requestInit = await requestInitFor(input, init);
+      if (url.hostname === "api.mistral.ai" && url.pathname.endsWith("/chat/completions")) {
+        const body = await rakazoMistralHistoryBody(requestInit.body);
+        if (body !== requestInit.body) {
+          requestInit.body = body;
+          requestInit.headers = new Headers(requestInit.headers);
+          requestInit.headers.delete("content-length");
+        }
+      }
       let headers = requestInit.headers;
       if (customHeaders !== undefined && Object.keys(customHeaders).length > 0) {
         const merged = new Headers(headers);
@@ -336,7 +370,12 @@ export function createOpenAiCompatibleFetch(
         redirect: "error",
         dispatcher,
       } as RequestInit & { dispatcher: Dispatcher });
-      return await closeDispatcherWithResponse(response, dispatcher);
+      return await closeDispatcherWithResponse(
+        url.hostname === "api.mistral.ai" && url.pathname.endsWith("/chat/completions")
+          ? rakazoMistralContentResponse(response)
+          : response,
+        dispatcher,
+      );
     } catch (error) {
       await dispatcher.destroy().catch(() => undefined);
       throw error;
@@ -792,4 +831,161 @@ async function listOpenAiCompatibleModels(
   } finally {
     clearTimeout(timeout);
   }
+}
+
+type RakazoMistralRecord = Record<string, unknown>;
+
+function rakazoMistralRecord(value: unknown): RakazoMistralRecord | undefined {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    ? (value as RakazoMistralRecord)
+    : undefined;
+}
+
+function rakazoMistralTextParts(value: unknown): string {
+  if (typeof value === "string") return value;
+  if (!Array.isArray(value)) return "";
+  return value
+    .map((part) => {
+      if (typeof part === "string") return part;
+      const record = rakazoMistralRecord(part);
+      if (!record) return "";
+      const text = record.text ?? record.summary ?? "";
+      return typeof text === "string" ? text : "";
+    })
+    .join("");
+}
+
+function rakazoMistralHistoryPayload(payload: unknown): { payload: unknown; changed: boolean } {
+  const root = rakazoMistralRecord(payload);
+  if (!root || !Array.isArray(root.messages)) return { payload, changed: false };
+  const q: RakazoMistralRecord = {
+    ...root,
+    messages: root.messages.map((m) => {
+      const record = rakazoMistralRecord(m);
+      return record ? { ...record } : m;
+    }),
+  };
+  let changed = false;
+  for (const m of q.messages as unknown[]) {
+    const record = rakazoMistralRecord(m);
+    if (!record) continue;
+    const textParts = rakazoMistralTextParts;
+    const thinking =
+      textParts(record.reasoning_content) ||
+      textParts(record.reasoning) ||
+      textParts(record.reasoning_details) ||
+      textParts(record.reasoning_text);
+    const hasFields = [
+      "reasoning_content",
+      "reasoning",
+      "reasoning_details",
+      "reasoning_text",
+    ].some((k) => Object.hasOwn(record, k));
+    if (!hasFields) continue;
+    for (const k of ["reasoning_content", "reasoning", "reasoning_details", "reasoning_text"]) {
+      delete record[k];
+    }
+    if (record.role === "assistant" && thinking) {
+      const content = Array.isArray(record.content)
+        ? record.content
+        : typeof record.content === "string" && record.content
+          ? [{ type: "text", text: record.content }]
+          : [];
+      record.content = [
+        { type: "thinking", thinking: [{ type: "text", text: thinking }] },
+        ...content,
+      ];
+    }
+    changed = true;
+  }
+  return { payload: changed ? q : payload, changed };
+}
+
+async function rakazoMistralHistoryBody(body: RequestInit["body"]): Promise<RequestInit["body"]> {
+  if (body == null) return body;
+  const raw = typeof body === "string" ? body : await new Response(body).text();
+  let payload: unknown;
+  try {
+    payload = JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+  const normalized = rakazoMistralHistoryPayload(payload);
+  return normalized.changed ? JSON.stringify(normalized.payload) : raw;
+}
+
+function rakazoMistralContentChunk(chunk: unknown): unknown {
+  const root = rakazoMistralRecord(chunk);
+  if (!root) return chunk;
+  const choices = Array.isArray(root.choices) ? root.choices : [];
+  for (const choice of choices) {
+    const choiceRecord = rakazoMistralRecord(choice);
+    const delta = rakazoMistralRecord(choiceRecord?.delta);
+    if (!delta || !Array.isArray(delta.content)) continue;
+    let text = "";
+    let thinking = "";
+    for (const part of delta.content) {
+      const partRecord = rakazoMistralRecord(part);
+      if (partRecord?.type === "text") {
+        text += typeof partRecord.text === "string" ? partRecord.text : "";
+      } else if (partRecord?.type === "thinking") {
+        const items = Array.isArray(partRecord.thinking) ? partRecord.thinking : [];
+        for (const item of items) {
+          const itemRecord = rakazoMistralRecord(item);
+          if (itemRecord?.type === "text") {
+            thinking += typeof itemRecord.text === "string" ? itemRecord.text : "";
+          }
+        }
+      } else {
+        throw new Error(`Unsupported Mistral streamed content part: ${String(partRecord?.type)}`);
+      }
+    }
+    delta.content = text || null;
+    if (thinking) {
+      const existing = typeof delta.reasoning_content === "string" ? delta.reasoning_content : "";
+      delta.reasoning_content = `${existing}${thinking}`;
+    }
+  }
+  return chunk;
+}
+
+function rakazoMistralContentResponse(response: Response): Response {
+  if (
+    !response.body ||
+    !response.ok ||
+    !response.headers.get("content-type")?.includes("text/event-stream")
+  )
+    return response;
+  let pending = "";
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  function line(value: string): string {
+    if (!value.startsWith("data:")) return value;
+    const data = value.slice(5).trim();
+    if (!data || data === "[DONE]") return value;
+    return `data: ${JSON.stringify(rakazoMistralContentChunk(JSON.parse(data)))}`;
+  }
+  const body = response.body.pipeThrough(
+    new TransformStream<Uint8Array, Uint8Array>({
+      transform(bytes, controller) {
+        pending += decoder.decode(bytes, { stream: true });
+        for (let end = pending.indexOf("\n"); end >= 0; end = pending.indexOf("\n")) {
+          controller.enqueue(encoder.encode(`${line(pending.slice(0, end).replace(/\r$/, ""))}\n`));
+          pending = pending.slice(end + 1);
+        }
+      },
+      flush(controller) {
+        pending += decoder.decode();
+        if (pending) controller.enqueue(encoder.encode(line(pending)));
+      },
+    }),
+  );
+  const headers = new Headers(response.headers);
+  headers.delete("content-length");
+  headers.delete("content-encoding");
+  return new Response(body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
 }

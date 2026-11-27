@@ -1855,3 +1855,120 @@ describe("outbound proxy", () => {
     });
   });
 });
+
+describe("migrated typed-content provider with the real installed SDK", () => {
+  it.each(["stream", "streamSimple"] as const)(
+    "normalizes history and fragmented SSE before SDK consumption (%s)",
+    async (method) => {
+      const id = "deepseek-v4-1-flash-1017";
+      const models = registerOpenAiCompatibleRuntime(createModels(), {
+        modelId: id,
+        baseUrl: "https://api.mistral.ai/v1",
+        reasoning: true,
+      });
+      const provider = models.getProvider(OPENAI_COMPATIBLE_PROVIDER_ID)!;
+      const model = models.getModel(OPENAI_COMPATIBLE_PROVIDER_ID, id)!;
+      let sent: Record<string, unknown> = {};
+      const observed: unknown[] = [];
+      const result = await provider[method](
+        model,
+        normalizeContext({ messages: [{ role: "user", content: "fixture", timestamp: 0 }] }),
+        {
+          apiKey: "fixture-only",
+          maxTokens: 100,
+          onPayload: (payload) => ({
+            ...(payload as Record<string, unknown>),
+            messages: [
+              {
+                role: "assistant",
+                content: "earlier",
+                reasoning_content: "prior-thought",
+                tool_calls: [
+                  {
+                    id: "call-1",
+                    type: "function",
+                    function: { name: "fixture_tool", arguments: "{}" },
+                  },
+                ],
+              },
+              { role: "tool", tool_call_id: "call-1", content: "observed" },
+              { role: "user", content: "continue" },
+            ],
+          }),
+          onProviderStreamEvent: (chunk) => {
+            observed.push(structuredClone(chunk));
+          },
+          fetch: async (_url, init) => {
+            sent = JSON.parse(String(init?.body));
+            const wire =
+              [
+                {
+                  id: "fixture",
+                  object: "chat.completion.chunk",
+                  model: id,
+                  choices: [
+                    {
+                      index: 0,
+                      delta: {
+                        role: "assistant",
+                        content: [
+                          { type: "thinking", thinking: [{ type: "text", text: "思考🌧️" }] },
+                          { type: "text", text: "正文你好" },
+                        ],
+                      },
+                      finish_reason: null,
+                    },
+                  ],
+                },
+                {
+                  id: "fixture",
+                  object: "chat.completion.chunk",
+                  model: id,
+                  choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                  usage: { prompt_tokens: 7, completion_tokens: 8, total_tokens: 15 },
+                },
+              ]
+                .map((chunk) => `data: ${JSON.stringify(chunk)}\r\n\r\n`)
+                .join("") + "data: [DONE]\n\n";
+            const bytes = new TextEncoder().encode(wire);
+            return new Response(
+              new ReadableStream<Uint8Array>({
+                start(controller) {
+                  for (let offset = 0; offset < bytes.length; offset += 3)
+                    controller.enqueue(bytes.slice(offset, offset + 3));
+                  controller.close();
+                },
+              }),
+              { headers: { "content-type": "text/event-stream" } },
+            );
+          },
+        },
+      ).result();
+      expect(result.stopReason).not.toBe("error");
+      expect(
+        result.content
+          .filter((part) => part.type === "text")
+          .map((part) => part.text)
+          .join(""),
+      ).toBe("正文你好");
+      expect(
+        result.content
+          .filter((part) => part.type === "thinking")
+          .map((part) => part.thinking)
+          .join(""),
+      ).toBe("思考🌧️");
+      const history = sent.messages as Array<Record<string, unknown>>;
+      expect(history[0]).not.toHaveProperty("reasoning_content");
+      expect(history[0]?.content).toEqual([
+        { type: "thinking", thinking: [{ type: "text", text: "prior-thought" }] },
+        { type: "text", text: "earlier" },
+      ]);
+      expect(history[0]?.tool_calls).toEqual([
+        { id: "call-1", type: "function", function: { name: "fixture_tool", arguments: "{}" } },
+      ]);
+      expect(history[1]?.tool_call_id).toBe("call-1");
+      expect(JSON.stringify(observed)).not.toContain("[object Object]");
+      expect(observed).toHaveLength(2);
+    },
+  );
+});

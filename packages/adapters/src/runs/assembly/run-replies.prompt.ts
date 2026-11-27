@@ -7,8 +7,8 @@ import {
 import { messageUserMaxLength } from "../lifecycle/user-progress.js";
 import { NO_RESPONSE } from "./silent-reply.js";
 
-export function longWorkProgressGuidance(maxLength = messageUserMaxLength()): string {
-  return `Send progress updates only when the work will take minutes — long computer tasks or multi-step jobs — never for quick replies and never to announce that you are starting. The one exception: once you are working in a browser or on a desktop on a task that will take a few minutes, tell the person right away with message_user that it will take a while. Even then send at most a few brief updates (a sentence or two each), not one per tool call, and do not narrate routine steps. Thinking stays private. message_user is capped at ${maxLength} characters and will be silently cut off if you exceed it \u2014 never put your final answer, a report, or any long-form deliverable in it. Always put the complete final answer in your normal reply, never split across message_user calls, and never assume a message_user update already delivered your content.`;
+export function longWorkProgressGuidance(_maxLength = messageUserMaxLength()): string {
+  return "Keep the person informed during long work with genuine progress and prompt answers to their follow-up questions. Public reply text is committed as a complete chat message at the end of each assistant reply, even while background tools continue. Use message_user for an immediate update during tools; conversational replies are delivered in full rather than silently truncated or suppressed after a few messages. Keep reasoning private. Give complete answers in public text, not in thinking, and let later answers start separately. Do not keep a reply artificially open while waiting on background work.";
 }
 
 export function messagesModeReplyGuidance(maxLength = messageUserMaxLength()): string {
@@ -146,7 +146,7 @@ export function completionMessageSegments(
  */
 export function midTaskMessagePrompt(text: string, canMessageUser: boolean): string {
   const next = canMessageUser
-    ? "If it asks something or changes the plan, answer briefly with message_user, then continue the task."
+    ? "Before taking any task action, reply with message_user in the actual chat. If this asks for work or changes the task, first state your understanding of the goal, scope, intended approach and result so the person can correct you; do not silently start scripts or tools. For a simple question, answer it directly. Then continue the task within the existing authorization, without waiting for an extra approval. Do not leave the response only in thinking."
     : "Take it into account and continue the task.";
   return `The person sent this while you were working:\n\n${text}\n\n${next}`;
 }

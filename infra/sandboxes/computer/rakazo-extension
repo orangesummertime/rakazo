@@ -1,0 +1,139 @@
+#!/usr/bin/env python3
+"""Durable per-profile unpacked extensions; temporary only when explicitly requested."""
+import argparse, base64, contextlib, datetime, fcntl, hashlib, json, os, shutil, socket, struct, sys, tempfile, urllib.parse, urllib.request
+from pathlib import Path
+
+def profile_for(value=None):
+    if value: return Path(value).expanduser().resolve()
+    if os.getenv('RAKAZO_BROWSER_PROFILE'): return Path(os.environ['RAKAZO_BROWSER_PROFILE']).expanduser().resolve()
+    number=os.getenv('DISPLAY',':1').lstrip(':').split('.')[0]
+    marker=Path('/tmp/rakazo/browser-profile-'+number)
+    if marker.exists(): return Path(marker.read_text().strip()).resolve()
+    return Path.home()/'.browser-profiles'/('chromium' if number=='1' else 'chromium-screen-'+number)
+
+def manifest_path(profile): return profile/'RakazoExtensions'/'installed.json'
+def read_registry(profile):
+    p=manifest_path(profile)
+    return json.loads(p.read_text()) if p.exists() else {'version':1,'extensions':[]}
+@contextlib.contextmanager
+def registry_lock(profile):
+    root=manifest_path(profile).parent;root.mkdir(parents=True,exist_ok=True)
+    with (root/'registry.lock').open('a') as handle:
+        fcntl.flock(handle,fcntl.LOCK_EX);yield
+
+def save_registry(profile,registry):
+    p=manifest_path(profile);p.parent.mkdir(parents=True,exist_ok=True)
+    with tempfile.NamedTemporaryFile(mode='w',dir=p.parent,delete=False) as out:
+        json.dump(registry,out,ensure_ascii=False,indent=2);out.write('\n');out.flush();os.fsync(out.fileno());tmp=out.name
+    os.replace(tmp,p)
+
+def receive_exact(sock,n):
+    data=b''
+    while len(data)<n:
+        chunk=sock.recv(n-len(data))
+        if not chunk: raise ConnectionError('CDP connection closed')
+        data+=chunk
+    return data
+
+def send_frame(sock,payload,opcode=1):
+    mask=os.urandom(4);n=len(payload)
+    header=bytes([0x80|opcode,0x80|(n if n<126 else 126 if n<65536 else 127)])
+    if n>=126:header+=struct.pack('!H' if n<65536 else '!Q',n)
+    sock.sendall(header+mask+bytes(b^mask[i%4] for i,b in enumerate(payload)))
+
+def cdp(port,method,params=None):
+    with urllib.request.urlopen('http://127.0.0.1:'+str(port)+'/json/version',timeout=8) as response:
+        address=json.load(response)['webSocketDebuggerUrl']
+    u=urllib.parse.urlsplit(address);sock=socket.create_connection((u.hostname,u.port),timeout=12)
+    with sock:
+        key=base64.b64encode(os.urandom(16)).decode()
+        sock.sendall(('GET '+u.path+' HTTP/1.1\r\nHost: '+u.netloc+'\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: '+key+'\r\nSec-WebSocket-Version: 13\r\n\r\n').encode())
+        header=b''
+        while not header.endswith(b'\r\n\r\n'): header+=receive_exact(sock,1)
+        if b' 101 ' not in header.split(b'\r\n')[0]:raise RuntimeError('CDP WebSocket upgrade rejected')
+        send_frame(sock,json.dumps({'id':1,'method':method,'params':params or {}}).encode());body=b''
+        while True:
+            a,b=receive_exact(sock,2);n=b&127
+            if n==126:n=struct.unpack('!H',receive_exact(sock,2))[0]
+            elif n==127:n=struct.unpack('!Q',receive_exact(sock,8))[0]
+            mask=receive_exact(sock,4) if b&128 else None;payload=receive_exact(sock,n)
+            if mask:payload=bytes(v^mask[i%4] for i,v in enumerate(payload))
+            opcode=a&15
+            if opcode==8:raise ConnectionError('CDP closed without result')
+            if opcode==9:send_frame(sock,payload,10);continue
+            if opcode not in [0,1]:continue
+            body+=payload
+            if not a&128:continue
+            result=json.loads(body);body=b''
+            if result.get('id')!=1:continue
+            if 'error' in result:raise RuntimeError(json.dumps(result['error'],ensure_ascii=False))
+            return result.get('result',{})
+
+def port_for(profile,explicit=None):
+    if explicit:return explicit
+    for p in Path('/tmp/rakazo').glob('browser-profile-*'):
+        if Path(p.read_text().strip()).resolve()==profile:return 9221+int(p.name.rsplit('-',1)[1])
+    number=os.getenv('DISPLAY',':1').lstrip(':').split('.')[0]
+    return 9221+int(number)
+
+def persistent_source(source,profile):
+    # Already durable browser-extension source keeps its path and thus Chromium's extension ID.
+    home=Path.home().resolve()
+    if source.is_relative_to(home):return source
+    digest=hashlib.sha256(str(source).encode()).hexdigest()[:20]
+    target=profile/'RakazoExtensions'/'sources'/digest
+    target.parent.mkdir(parents=True,exist_ok=True)
+    shutil.copytree(source,target,dirs_exist_ok=True)
+    return target
+
+def main():
+    parser=argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('action',choices=['install','list','paths','uninstall','restore'])
+    parser.add_argument('source',nargs='?');parser.add_argument('--profile');parser.add_argument('--port',type=int)
+    parser.add_argument('--temporary',action='store_true',help='explicit plugin debugging only; not saved or restored')
+    args=parser.parse_args();profile=profile_for(args.profile);port=port_for(profile,args.port)
+    if args.action=='paths':
+        entries=read_registry(profile)['extensions'];print(','.join(x['path'] for x in entries));return
+    if args.action=='list':
+        registry=read_registry(profile)
+        try:loaded=cdp(port,'Extensions.getExtensions').get('extensions',[]);error=None
+        except Exception as exc:loaded=[];error=str(exc)
+        print(json.dumps({'profile':str(profile),'registered':registry['extensions'],'loaded':loaded,'inspectionError':error},ensure_ascii=False));return
+    if args.action=='install':
+        if not args.source:parser.error('install requires the extension directory')
+        source=Path(args.source).expanduser().resolve();meta=json.loads((source/'manifest.json').read_text())
+        if ',' in str(source):parser.error('Chromium cannot separate this path in --load-extension; choose a path without commas')
+        if args.temporary:
+            result=cdp(port,'Extensions.loadUnpacked',{'path':str(source)})
+            print(json.dumps({'ok':True,'persistent':False,'debugOnly':True,**result}));return
+        with registry_lock(profile):
+            source=persistent_source(source,profile);registry=read_registry(profile)
+            entry=next((x for x in registry['extensions'] if x['path']==str(source)),None)
+            if entry is None:
+                entry={'path':str(source),'name':meta.get('name'),'installedAt':datetime.datetime.now(datetime.timezone.utc).isoformat()};registry['extensions'].append(entry)
+            entry['version']=meta.get('version');save_registry(profile,registry)
+            try:
+                result=cdp(port,'Extensions.loadUnpacked',{'path':str(source)})
+                entry['id']=result['id'];save_registry(profile,registry)
+                loaded=cdp(port,'Extensions.getExtensions').get('extensions',[])
+                if not any(x['id']==entry['id'] and x.get('enabled',True) for x in loaded):raise RuntimeError('extension load receipt not present in actual inventory')
+                print(json.dumps({'ok':True,'persistent':True,'loaded':True,'profile':str(profile),**entry},ensure_ascii=False))
+            except Exception as exc:
+                print(json.dumps({'ok':False,'persistent':True,'loaded':False,'pendingRestart':True,'error':str(exc),'profile':str(profile),'path':str(source)},ensure_ascii=False));sys.exit(1)
+        return
+    if args.action=='restore':
+        for entry in read_registry(profile)['extensions']:cdp(port,'Extensions.loadUnpacked',{'path':entry['path']})
+        print(json.dumps({'ok':True,'loaded':cdp(port,'Extensions.getExtensions').get('extensions',[])}));return
+    if args.action=='uninstall':
+        if not args.source:parser.error('uninstall requires extension ID or path')
+        with registry_lock(profile):
+            registry=read_registry(profile);removed=[x for x in registry['extensions'] if args.source in [x.get('id'),x['path']]]
+            if not removed:raise RuntimeError('extension is not registered in this profile')
+            for entry in removed:
+                if entry.get('id'):cdp(port,'Extensions.uninstall',{'id':entry['id']})
+            registry['extensions']=[x for x in registry['extensions'] if x not in removed];save_registry(profile,registry)
+            print(json.dumps({'ok':True,'persistent':True,'uninstalled':removed},ensure_ascii=False))
+
+if __name__=='__main__':
+    try:main()
+    except Exception as exc:print(json.dumps({'ok':False,'error':str(exc)},ensure_ascii=False));sys.exit(1)

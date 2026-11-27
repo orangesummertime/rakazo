@@ -401,7 +401,14 @@ describe("paused turn context", () => {
         },
         {
           expect(request) {
-            expect(request.messages.at(-1)).toMatchObject({
+            expect(
+              request.messages
+                .filter(
+                  (message) =>
+                    !JSON.stringify(message.content).includes("<runtime_execution_metadata>"),
+                )
+                .at(-1),
+            ).toMatchObject({
               role: "tool",
               tool_call_id: "question",
             });
@@ -700,7 +707,14 @@ describe("paused turn context", () => {
           expect(request) {
             // A stored own reply that arrived since the pause is an assistant turn, and a run
             // cannot continue from one, so the request still ends on the pending result.
-            expect(request.messages.at(-1)).toMatchObject({
+            expect(
+              request.messages
+                .filter(
+                  (message) =>
+                    !JSON.stringify(message.content).includes("<runtime_execution_metadata>"),
+                )
+                .at(-1),
+            ).toMatchObject({
               role: "tool",
               tool_call_id: "question",
             });
@@ -756,9 +770,14 @@ describe("paused turn context", () => {
           },
           {
             expect(request) {
-              const last = request.messages.at(-1);
+              // Compatible transports may join adjacent user/metadata blocks.
+              const last = request.messages.findLast(
+                (message) =>
+                  message.role === "user" &&
+                  JSON.stringify(message.content).includes("Also take two."),
+              );
               expect(last?.role).toBe("user");
-              expect(String(last?.content)).toBe(
+              expect(JSON.stringify(last?.content)).toContain(
                 group ? "[User]: Also take two." : "Also take two.",
               );
             },
@@ -834,7 +853,12 @@ describe("paused turn context", () => {
           },
           {
             expect(request) {
-              expect(request.messages.slice(0, pausedPrefix.length)).toEqual(pausedPrefix);
+              // The live system metadata is rebuilt to include the resumed tool result.
+              // Non-system history must remain byte-for-byte in its original order.
+              expect(request.messages.slice(1, pausedPrefix.length)).toEqual(pausedPrefix.slice(1));
+              expect(request.messages[0]?.role).toBe("system");
+              expect(JSON.stringify(request.messages[0])).toContain("Complete the fixture.");
+              expect(JSON.stringify(request.messages)).toContain("pending-call");
               const evidence = request.messages.findIndex(
                 (message) => message.role === "tool" && message.tool_call_id === "evidence-call",
               );

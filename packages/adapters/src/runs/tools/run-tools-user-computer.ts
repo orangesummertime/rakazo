@@ -224,7 +224,7 @@ export async function userComputerShell(ctx: RunContext, call: ToolCall) {
         signal,
         deviceId,
       ),
-      { secrets: ctx.secrets },
+      { secrets: ctx.secrets, shouldYield: call.observer?.hasPendingSteering },
     );
     if (!observed.completion) return call.finish(observed.result);
     void observed.completion.catch(() => undefined);

@@ -12,6 +12,7 @@ import { requeueComputerRun, requeueInterruptedRun } from "../lifecycle/run-life
 import { subagentMarksUnread } from "../lifecycle/run-notifications.js";
 import {
   canPublishDurableNarration,
+  finishAssistantText,
   flushProgress,
   holdsTransientProgress,
   mayBeSilentEnding,
@@ -107,6 +108,7 @@ export async function consumeRunEvents(
         event.type === "ask" ||
         event.type === "takeover" ||
         event.type === "turn" ||
+        event.type === "assistant_text_end" ||
         event.type === "done"
       )
         await publishThinking(false);
@@ -119,6 +121,8 @@ export async function consumeRunEvents(
       }
       if (event.type === "text") {
         await streamText(ctx, event);
+      } else if (event.type === "assistant_text_end") {
+        await finishAssistantText(ctx);
       } else if (event.type === "turn") {
         reply.assistantTurnBreakPending = true;
       } else if (event.type === "steered") {

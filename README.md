@@ -1,5 +1,21 @@
 # Rakazo
 
+## Our Mod / 我们的定制版
+
+本仓库的 `main` 是我们持续维护的 Mod：官方 Vibe CLI 接入、任务理解防刷屏、长任务中途回复、浏览器扩展持久化，以及工具回执和断点恢复。验证通过的新功能会直接合入这里。
+
+This fork keeps Rakazo's upstream features and adds our production-tested Mod:
+
+- **Official Mistral Vibe CLI:** a native CLI provider while Rakazo retains its complete tool executor, approvals, history and recovery workflow.
+- **One opening per task:** acknowledgement follows actual message delivery, preventing repeated “task understanding” messages on tool continuations.
+- **Responsive long-running work:** answer new user messages while the original task continues, with live instruction refresh and durable steering.
+- **Persistent browser extensions:** installed extensions are recorded per profile and restored on ordinary browser restarts; existing browser data is retained.
+- **Typed reasoning and reliable receipts:** keep thinking separate from visible text, preserve full supplied history/tool attribution, and resume from real execution results rather than repeating finished actions.
+
+See [FLAVOR.md](FLAVOR.md) for the full Mod description, official Vibe setup and test evidence. `main` is this fork's maintained Mod branch; verified features are merged here. `production-custom` follows the same reviewed code, while release tags preserve specific snapshots.
+
+---
+
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
 
 [![GitHub stars](https://img.shields.io/github/stars/elie222/rakazo?labelColor=black&style=for-the-badge&color=2563EB)](https://github.com/elie222/rakazo/stargazers)

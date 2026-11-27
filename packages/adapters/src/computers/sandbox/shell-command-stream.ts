@@ -1,6 +1,6 @@
 import { setImmediate } from "node:timers/promises";
 import type { ProcessEvent } from "@rakazo/adapter-kit";
-import { redactSecrets } from "@rakazo/core";
+import { abortableDelay, redactSecrets } from "@rakazo/core";
 import { automated } from "../../messaging/automated-messages.prompt.js";
 import { shortenPlainText } from "../../runtime/context/context-selection.js";
 import { TOOL_RESULT_TEXT_LIMIT } from "../../runtime/pi/pi-runtime-limits.js";
@@ -42,7 +42,7 @@ function showsSignInPrompt(snapshot: ShellCommandSnapshot): boolean {
 }
 
 export const SHELL_STILL_RUNNING_NOTICE =
-  "Still running. Tell the user any one-time code or sign-in URL in the output.";
+  "Still running in the background. Do not restart this command. Respond to any new user message now; final output will arrive when the command exits. Relay any one-time code or sign-in URL in the output.";
 
 export interface ShellCommandSnapshot {
   stdout: string;
@@ -103,9 +103,16 @@ export async function deliverFinishedShells(
     toolResults: Array<{ toolName?: string; details?: unknown }>;
   },
   signal?: AbortSignal,
+  shouldYield?: () => Promise<boolean>,
 ): Promise<void> {
   if (pending.length === 0 || turnReturnedRunningShell(turn)) return;
   if (turn.message?.stopReason === "error" || turn.message?.stopReason === "aborted") return;
+  // Keep ownership of every completion while waiting. A new user message resumes
+  // the model without cancelling or losing the background commands.
+  if (turn.toolResults.length === 0 && shouldYield) {
+    const allFinished = Promise.all(pending.map((completion) => finishOrAbort(completion, signal)));
+    if (await shellSteeringReady(allFinished, shouldYield, signal)) return;
+  }
   const batch =
     turn.toolResults.length > 0 ? await takeExited(pending) : pending.splice(0, pending.length);
   const results = await Promise.all(batch.map((completion) => finishOrAbort(completion, signal)));
@@ -178,6 +185,7 @@ export async function observeShellCommand(
     idleMs?: number;
     quietMs?: number;
     onOutput?: (snapshot: ShellCommandSnapshot) => void;
+    shouldYield?: () => Promise<boolean>;
   },
 ): Promise<{
   result: ShellCommandResult;
@@ -245,13 +253,20 @@ export async function observeShellCommand(
     return { ...redact({ stdout, stderr }, false), code: code ?? 0 };
   })();
 
+  const observing = new AbortController();
+  const steering = options.shouldYield
+    ? shellSteeringReady(done, options.shouldYield, observing.signal).then((ready) =>
+        ready ? ("idle" as const) : ("done" as const),
+      )
+    : new Promise<never>(() => {});
   const reason = await Promise.race([
+    steering,
     idlePromise,
     done.then(
       () => "done" as const,
       () => "done" as const,
     ),
-  ]);
+  ]).finally(() => observing.abort());
   if (reason === "done" || finished || code !== undefined) {
     return { result: await done };
   }
@@ -261,4 +276,35 @@ export async function observeShellCommand(
     result: { ...redact({ stdout, stderr }, true), code: null, running: true },
     completion: done,
   };
+}
+
+/** Poll only while a shell blocks the conversation. Never stop the shell itself. */
+async function shellSteeringReady(
+  completion: Promise<unknown>,
+  shouldYield: () => Promise<boolean>,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const settled = completion.then(
+    () => true,
+    () => true,
+  );
+  while (!signal?.aborted) {
+    const tick = new AbortController();
+    try {
+      const ended = await Promise.race([
+        settled,
+        abortableDelay(500, signal ? AbortSignal.any([signal, tick.signal]) : tick.signal).then(
+          () => false,
+        ),
+      ]);
+      if (ended || signal?.aborted) return false;
+    } catch (error) {
+      if (signal?.aborted) return false;
+      throw error;
+    } finally {
+      tick.abort();
+    }
+    if (await shouldYield()) return true;
+  }
+  return false;
 }

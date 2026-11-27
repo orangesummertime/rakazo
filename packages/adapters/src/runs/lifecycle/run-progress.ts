@@ -36,7 +36,6 @@ import {
   isUserProgressClientNonce,
   midTurnProgressBudgetAllows,
   narrationStatusLine,
-  USER_PROGRESS_MESSAGE_MAX_LENGTH,
   userProgressClientNonce,
 } from "./user-progress.js";
 
@@ -176,7 +175,7 @@ export function narrationBecomesMessages(ctx: RunContext) {
 }
 
 export function canPublishDurableNarration(ctx: RunContext) {
-  return narrationBecomesMessages(ctx) && canPublishDurableProgress(ctx.state.reply);
+  return narrationBecomesMessages(ctx);
 }
 
 export function flushPendingTools(reply: ReplyState) {
@@ -301,13 +300,11 @@ export async function publishMidTurnNarration(ctx: RunContext, beforeConnectCard
   // Text the redactor still holds back belongs to the text just taken out.
   reply.redactor.skip();
   const promotes = runPromotesMidTurnNarration(run.trigger);
-  if (
-    text.length <= USER_PROGRESS_MESSAGE_MAX_LENGTH &&
-    (canPublishDurableNarration(ctx) || (beforeConnectCard && narrationBecomesMessages(ctx)))
-  ) {
+  if (canPublishDurableNarration(ctx) || (beforeConnectCard && narrationBecomesMessages(ctx))) {
     reply.workingNotes.length = 0;
     reply.narrationStatusShowing = false;
     await publishInterimMessage(ctx, text);
+    reply.lastDiscardedMidTurnNarration = "";
     return undefined;
   }
   reply.discardedMidTurnNarration = true;
@@ -370,5 +367,27 @@ export async function showNarrationStatus(ctx: RunContext, note: string | undefi
     type: "thread.progress",
     runId,
     payload: { reset: true, text: narrationStatusLine(note), activity: true },
+  });
+}
+
+/** Flush and commit this reply before background waiting or a later user question can replace it. */
+export async function finishAssistantText(ctx: RunContext) {
+  await flushProgress(ctx);
+  if (!narrationBecomesMessages(ctx)) return;
+  const { reply } = ctx.state;
+  const pending = extractNarrationText(reply.messageSegments, reply.currentTextSegment).text;
+  if (!pending.trim() || mayBeSilentEnding(ctx, pending) || isExactNoResponse(pending)) return;
+  await publishMidTurnNarration(ctx);
+  reply.assistantTurnText = "";
+  reply.textSinceLastStep = "";
+  reply.assistantTurnBreakPending = false;
+  // End the composing preview without marking the still-running background job complete.
+  await ctx.deps.events.append({
+    spaceId: ctx.run.spaceId,
+    threadId: ctx.thread.id,
+    botId: ctx.bot.id,
+    runId: ctx.runId,
+    type: "thread.progress",
+    payload: { reset: true, text: "", activity: true },
   });
 }

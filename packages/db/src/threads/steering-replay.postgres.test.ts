@@ -622,4 +622,71 @@ describePostgres("steering after a run ends without completing (PostgreSQL)", ()
       ),
     ).toEqual([pending[1]!.id]);
   });
+  it.each(["routine", "webhook"])(
+    "claims the owner's pending question during an active %s",
+    async (trigger) => {
+      const { run } = await runSteeredByMessage("running");
+      await system.run.update({ where: { id: run.id }, data: { trigger } });
+      const message = await createThreadMessage(system, {
+        threadId,
+        role: "user",
+        blocks: [{ kind: "text", text: "status question" }],
+      });
+      const pending = await system.steeringMessage.create({
+        data: { messageId: message.id, botId, userId, runId: null, originTrigger: null },
+      });
+      const claimed = await asOwner(() =>
+        claimSteering(prisma, {
+          threadId,
+          botId,
+          runId: run.id,
+          leaseOwner: "worker-1",
+          leaseFence: 1,
+          seenIds: [],
+        }),
+      );
+      expect(claimed.map((row) => row.id)).toContain(pending.id);
+      expect((await system.run.findUniqueOrThrow({ where: { id: run.id } })).status).toBe(
+        "running",
+      );
+    },
+  );
+  it("retains the new upstream unknown-chat boundary while enabling routine followups", async () => {
+    const { run } = await runSteeredByMessage("running");
+    const source = await createThreadMessage(system, {
+      threadId,
+      role: "user",
+      blocks: [{ kind: "text", text: "source" }],
+    });
+    await system.message.update({
+      where: { id: source.id },
+      data: { blocks: [{ kind: "text", text: "source" }, { kind: "invalid-legacy-block" }] },
+    });
+    await system.run.update({
+      where: { id: run.id },
+      data: { trigger: "messaging", sourceMessageId: source.id },
+    });
+    const message = await createThreadMessage(system, {
+      threadId,
+      role: "user",
+      blocks: [{ kind: "text", text: "private pending" }],
+    });
+    const pending = await system.steeringMessage.create({
+      data: { messageId: message.id, botId, userId, runId: null, originTrigger: null },
+    });
+    const claimed = await asOwner(() =>
+      claimSteering(prisma, {
+        threadId,
+        botId,
+        runId: run.id,
+        leaseOwner: "worker-1",
+        leaseFence: 1,
+        seenIds: [],
+      }),
+    );
+    expect(claimed.map((row) => row.id)).not.toContain(pending.id);
+    expect(
+      (await system.steeringMessage.findUniqueOrThrow({ where: { id: pending.id } })).runId,
+    ).toBeNull();
+  });
 });
