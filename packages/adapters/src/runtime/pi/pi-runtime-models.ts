@@ -13,6 +13,11 @@ import { canonicalPiProviderId, usableModelId } from "@rakazo/contracts";
 import { DEFAULT_OPENROUTER_MODEL_ID } from "../../models/deployment-model.js";
 import { withDataRetention } from "../../models/endpoints/data-retention.js";
 import { withVertexRouting } from "../../models/endpoints/google-vertex-routing.js";
+import {
+  MISTRAL_VIBE_PROVIDER_ID,
+  registerNativeVibeCatalog,
+  registerNativeVibeProvider,
+} from "../../providers/cli-model/mistral-vibe/provider.js";
 import { PiRuntimeCredentialStore, toOAuthCredential } from "./models/pi-credentials.js";
 import {
   liveModelSibling,
@@ -39,8 +44,10 @@ import { scopedRuntimeModels } from "./pi-runtime-scope.js";
 // would run before .env is loaded and miss the local provider entirely.
 let catalogModelsCache: Models | undefined;
 export function createRuntimeModels(): MutableModels {
-  return registerOpenAiCompatibleCatalog(
-    registerLocalProvider(applyPiModelCompatibility(builtinModels())),
+  return registerNativeVibeCatalog(
+    registerOpenAiCompatibleCatalog(
+      registerLocalProvider(applyPiModelCompatibility(builtinModels())),
+    ),
   );
 }
 function catalogModels(): Models {
@@ -163,6 +170,12 @@ export function modelsForRequest(
   provider: string,
   credentials?: PiRuntimeCredentialStore,
 ): Models {
+  if (provider === MISTRAL_VIBE_PROVIDER_ID && request.model.baseUrl) {
+    return registerNativeVibeProvider(createRuntimeModels(), {
+      modelId: request.model.id,
+      baseUrl: request.model.baseUrl,
+    });
+  }
   const store = credentials ?? credentialStoreForRequest(request, provider);
   if (store) {
     return registerOpenAiCompatibleCatalog(

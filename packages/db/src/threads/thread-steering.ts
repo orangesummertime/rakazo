@@ -130,12 +130,10 @@ async function claimSteeringOnce(
         userId: run.userId,
         ...(delegatedResult ? { originTrigger: messaging ? "messaging" : null } : {}),
         id: input.seenIds.length ? { notIn: input.seenIds } : undefined,
-        // A routine or webhook turn only takes steering addressed to it; pending user messages
-        // wait for the conversational continuation that starts once it finishes.
-        OR:
-          isConversationalRun(run.trigger) && !unknownChat
-            ? [pendingWhere, { runId: input.runId }]
-            : [{ runId: input.runId }],
+        // The owner can ask questions while any task runs, including a routine.
+        // Preserve the same owner, thread and channel filters; do not delay their
+        // private message until the automated task finishes.
+        OR: unknownChat ? [{ runId: input.runId }] : [pendingWhere, { runId: input.runId }],
         message: {
           threadId: input.threadId,
           // Private follow-ups remain unclaimed for the existing private continuation.

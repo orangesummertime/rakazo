@@ -252,3 +252,116 @@ describe("Pi runtime transcript sent to a provider that binds thinking to its co
     expect(JSON.stringify(last)).not.toContain("truncated");
   });
 });
+
+describe("task acknowledgement lifecycle on the actual model request", () => {
+  it.each([false, true])(
+    "removes the opening demand after publication (first receipt fails: %s)",
+    async (firstFails) => {
+      const input = request();
+      input.tools!.push({
+        name: "message_user",
+        description: "Send an update",
+        inputSchema: { type: "object", properties: { message: { type: "string" } } },
+      });
+      const contexts: Context[] = [];
+      const publications: string[] = [];
+      input.executeTool = vi.fn(async (name, args) => {
+        if (name === "message_user") {
+          publications.push(String(args.message));
+          return { ok: true, posted: !(firstFails && publications.length === 1) };
+        }
+        return { lines: "actual work result" };
+      });
+      const ackCalls = firstFails ? 2 : 1;
+      providerState.stream.mockImplementation((_model: unknown, context: Context) => {
+        contexts.push(structuredClone(context));
+        const step = contexts.length - 1;
+        return stream(
+          reply(
+            step < ackCalls
+              ? [
+                  {
+                    type: "toolCall",
+                    id: `ack-${step}`,
+                    name: "message_user",
+                    arguments: { message: "I will investigate the alarm and report the cause." },
+                  },
+                ]
+              : step === ackCalls
+                ? [{ type: "toolCall", id: "work", name: "fetch_logs", arguments: { step: 0 } }]
+                : [{ type: "text", text: "Done." }],
+          ),
+        );
+      });
+      await run(input);
+      expect(contexts).toHaveLength(ackCalls + 2);
+      for (let i = 0; i < contexts.length; i++) {
+        expect(
+          JSON.stringify(
+            contexts[i]!.messages.filter((message) => message.role === "system"),
+          ).includes("Do this now, not after investigating"),
+        ).toBe(i < ackCalls);
+      }
+      expect(input.executeTool).toHaveBeenCalledWith(
+        "fetch_logs",
+        { step: 0 },
+        expect.stringContaining("work"),
+        undefined,
+        expect.any(Object),
+      );
+    },
+  );
+});
+
+it("rearms the opening only for a new user steering message and clears it after its receipt", async () => {
+  const input = request();
+  input.tools!.push({
+    name: "message_user",
+    description: "Send update",
+    inputSchema: { type: "object" },
+  });
+  let inject = false;
+  input.claimSteering = async (seen) =>
+    inject && !seen.includes("new-input")
+      ? [
+          {
+            id: "new-input",
+            messageId: "new-message",
+            origin: "user",
+            text: "Also check the next alarm",
+          },
+        ]
+      : [];
+  input.executeTool = vi.fn(async (name) => {
+    if (name === "fetch_logs") inject = true;
+    return { ok: true, posted: name === "message_user" };
+  });
+  const prompts: string[] = [];
+  providerState.stream.mockImplementation((_model: unknown, context: Context) => {
+    prompts.push(JSON.stringify(context.messages.filter((message) => message.role === "system")));
+    const step = prompts.length - 1;
+    return stream(
+      reply(
+        step === 0 || step === 2
+          ? [
+              {
+                type: "toolCall",
+                id: `ack-${step}`,
+                name: "message_user",
+                arguments: { message: "I will check the requested alarm." },
+              },
+            ]
+          : step === 1
+            ? [{ type: "toolCall", id: "work", name: "fetch_logs", arguments: { step: 0 } }]
+            : [{ type: "text", text: "Done." }],
+      ),
+    );
+  });
+  await run(input);
+  expect(prompts.map((prompt) => prompt.includes("Do this now, not after investigating"))).toEqual([
+    true,
+    false,
+    true,
+    false,
+  ]);
+});

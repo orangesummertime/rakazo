@@ -256,6 +256,8 @@ export interface AgentToolExecutionResult {
 
 /** Hooks for a tool call that can report output before it returns. */
 export interface AgentToolExecutionObserver {
+  /** Yield a running shell to already claimed user steering without rerunning the command. */
+  hasPendingSteering?: () => Promise<boolean>;
   /**
    * A shell command has already produced output and is still running.
    * Resolves with the final redacted result when the process exits.
@@ -795,6 +797,8 @@ export interface AgentRunRequest {
   onToolCompleted?: (completion: AgentToolCompletion) => Promise<void> | void;
   /** Atomically claim durable user steering at the runtime's next safe turn boundary. */
   claimSteering?: (seenIds: string[]) => Promise<AgentSteeringMessage[]>;
+  /** Reload the current bot profile instructions before each model request, including resumed runs. */
+  refreshInstructions?: () => Promise<string>;
   /**
    * Known run secret values, live for the run. The runtime redacts them from a tool
    * argument that is kept outside the tool call itself (the ask card's detail) before
@@ -869,6 +873,8 @@ export interface ModelCallObserver {
 
 export type AgentRuntimeEvent =
   | { type: "text"; text: string }
+  /** A complete assistant reply is ready even when background tools keep the run alive. */
+  | { type: "assistant_text_end" }
   /** Explicit provider reasoning lifecycle only; never contains reasoning text. */
   | { type: "thinking"; active: boolean }
   /** A new assistant message starts; its text does not continue the previous text. */

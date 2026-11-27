@@ -29,6 +29,8 @@ import {
   modelProviderAllowlist,
 } from "../../../models/model-provider-allowlist.js";
 import { modelProviderDefinition } from "../../../models/model-provider-registry.js";
+import { registerNativeVibeProvider } from "../../../providers/cli-model/mistral-vibe/provider.js";
+import { MISTRAL_VIBE_MODEL_ID } from "../../../providers/cli-model/mistral-vibe/provider-id.js";
 import { MODEL_CONNECT_TIMEOUT_MS } from "../pi-runtime-limits.js";
 import { maximumModelCallCost } from "../usage/pi-usage.js";
 import { LOCAL_PROVIDER_ID, registerLocalProvider } from "./pi-local-provider.js";
@@ -251,8 +253,11 @@ function buildPiCatalog(): PiCatalogEntry[] {
   catalogBaseUrls.clear();
   hiddenCatalogKeys.clear();
   pricedCatalogKeys.clear();
-  const models = registerOpenAiCompatibleCatalog(
-    registerLocalProvider(applyPiModelCompatibility(builtinModels())),
+  const models = registerNativeVibeProvider(
+    registerOpenAiCompatibleCatalog(
+      registerLocalProvider(applyPiModelCompatibility(builtinModels())),
+    ),
+    { modelId: MISTRAL_VIBE_MODEL_ID, baseUrl: process.env.MODEL_CLI_BASE_URL?.trim() ?? "" },
   );
   const entries: PiCatalogEntry[] = [];
   for (const provider of models.getProviders()) {

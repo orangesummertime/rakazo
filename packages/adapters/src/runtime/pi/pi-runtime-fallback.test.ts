@@ -70,6 +70,10 @@ vi.mock("./models/pi-openai-compatible-provider.js", () => ({
 import { sharedTokenPacer } from "../../models/endpoints/token-pacer.js";
 import { estimateModelContextTokens } from "../../models/model-context.js";
 import { IMAGE_RETURNING_COMPUTER_TOOLS } from "../../models/model-vision.js";
+
+// Filesystem refresh has its own integration coverage; fake-clock retries must not race disk IO.
+vi.mock("../owner/global-rules.js", () => ({ loadGlobalRules: async () => "" }));
+
 import { PiAgentRuntime } from "./pi-runtime.js";
 import { MODEL_STREAM_IDLE_TIMEOUT_MS, MODEL_STREAM_TIMEOUT_MS } from "./pi-runtime-limits.js";
 import { PiJsonlSessionRecorder } from "./pi-session.js";

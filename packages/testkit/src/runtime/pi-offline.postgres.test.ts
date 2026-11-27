@@ -20,6 +20,15 @@ describe.skipIf(!databaseAvailable)("offline Pi product journey", () => {
       apiKey: fixtureKey,
       steps: [
         {
+          expect() {},
+          response: {
+            type: "tool",
+            id: "opening",
+            name: "message_user",
+            arguments: { message: "I will save the fixture file and verify its size." },
+          },
+        },
+        {
           expect(request) {
             expect(JSON.stringify(request.messages)).toContain("Save hello to notes/result.txt.");
             expect(request.tools).toContainEqual(
@@ -71,6 +80,7 @@ describe.skipIf(!databaseAvailable)("offline Pi product journey", () => {
         webOrigin: fixtureOrigin,
         dataDir,
         sandboxProvider: "fake",
+        mcpAllowPrivateEndpoint: true,
         agentRuntime: "pi",
         wakeupDriver: "memory",
         signupsEnabled: "true",
@@ -146,8 +156,9 @@ describe.skipIf(!databaseAvailable)("offline Pi product journey", () => {
         where: { botId: bot.id, type: "agent.tool.called" },
         select: { payload: true },
       });
-      expect(tools).toHaveLength(2);
-      expect(JSON.stringify(tools[0])).toContain("write_file");
+      expect(tools).toHaveLength(3);
+      expect(JSON.stringify(tools[0])).toContain("message_user");
+      expect(JSON.stringify(tools[1])).toContain("write_file");
       const commands = await rpc<Array<Record<string, unknown>>>(
         handles.app,
         cookie,

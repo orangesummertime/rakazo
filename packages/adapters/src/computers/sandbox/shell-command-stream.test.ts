@@ -500,3 +500,26 @@ describe("formatFinishedShellCommand", () => {
     expect(body.endsWith("😀b")).toBe(true);
   });
 });
+
+it("yields the original live shell for incoming steering and delivers its completion without a second execution", async () => {
+  const finish = deferred();
+  let executions = 0;
+  const observed = await observeShellCommand(
+    (async function* () {
+      executions++;
+      yield { type: "stdout" as const, data: "original start\n" };
+      await finish.promise;
+      yield { type: "stdout" as const, data: "original end\n" };
+      yield { type: "exit" as const, code: 0 };
+    })(),
+    { secrets: [], idleMs: 60_000, quietMs: 60_000, shouldYield: async () => true },
+  );
+  expect(observed.result).toMatchObject({ running: true });
+  expect(executions).toBe(1);
+  finish.resolve();
+  expect(await observed.completion).toMatchObject({
+    code: 0,
+    stdout: "original start\noriginal end\n",
+  });
+  expect(executions).toBe(1);
+});

@@ -28,6 +28,7 @@ import { estimateTextTokens, lowTextTokens } from "../../context/context-selecti
 import type { RejectedProviderRequest } from "../../provider-request-shape.js";
 import { withRejectedRequestCapture } from "../../provider-request-shape.js";
 import { LOCAL_PROVIDER_ID } from "../models/pi-local-provider-id.js";
+import { withModelOperation } from "../pi-model-run-scope.js";
 import { requestedPiCacheWriteRetention, resolvePiCacheRetention } from "./pi-cache-retention.js";
 import { recordPiTelemetryContent, withPiTelemetrySpan } from "./pi-telemetry.js";
 
@@ -497,30 +498,32 @@ export function observedPiStream(
           const reportRequestId = (id: string) =>
             reservation !== undefined ? observer?.onRequestId?.(reservation, id) : undefined;
           const callerOnProviderStreamEvent = streamOptions?.onProviderStreamEvent;
-          upstream = models.streamSimple(
-            model,
-            preparedContext,
-            collectRawUsage
-              ? {
-                  ...streamOptions,
-                  fetch: usageReportingFetch(
-                    model.provider === "openrouter"
-                      ? openRouterInferenceFetch(
-                          streamOptions?.fetch ?? globalThis.fetch,
-                          attribution.userId,
-                        )
-                      : (streamOptions?.fetch ?? globalThis.fetch),
-                    reported,
-                    reportRequestId,
-                  ),
-                  onProviderStreamEvent: async (event, eventModel) => {
-                    if (!sseObserved.has(reported)) {
-                      await observeUsageEvent(event, reported, reportRequestId);
-                    }
-                    await callerOnProviderStreamEvent?.(event, eventModel);
-                  },
-                }
-              : streamOptions,
+          upstream = withModelOperation(attribution.operationKind, () =>
+            models.streamSimple(
+              model,
+              preparedContext,
+              collectRawUsage
+                ? {
+                    ...streamOptions,
+                    fetch: usageReportingFetch(
+                      model.provider === "openrouter"
+                        ? openRouterInferenceFetch(
+                            streamOptions?.fetch ?? globalThis.fetch,
+                            attribution.userId,
+                          )
+                        : (streamOptions?.fetch ?? globalThis.fetch),
+                      reported,
+                      reportRequestId,
+                    ),
+                    onProviderStreamEvent: async (event, eventModel) => {
+                      if (!sseObserved.has(reported)) {
+                        await observeUsageEvent(event, reported, reportRequestId);
+                      }
+                      await callerOnProviderStreamEvent?.(event, eventModel);
+                    },
+                  }
+                : streamOptions,
+            ),
           );
         } catch (error) {
           // The request is sent while the stream is consumed, so this one never left.

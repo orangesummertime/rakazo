@@ -158,7 +158,7 @@ function modelTurnRequest(
   const { ctx } = turn;
   const { script, state } = turn.ctx;
   const { effects } = turn.ctx.state;
-  // The scripted runtime interprets the prompt as fixture commands.
+  // Keep current-turn snapshots out of replayed history, as in the upstream runtime.
   const currentTurnDataInPrompt =
     !scripted && (run.trigger === "user" || run.trigger === "follow_up");
   const redactedMemoryContext = memoryContext
@@ -167,39 +167,13 @@ function modelTurnRequest(
   const redactedScratchpadContext = scratchpadContext
     ? redactSecrets(scratchpadContext, runSecrets)
     : undefined;
-  // Keep these snapshots on the live turn. Replayed history comes from stored chat messages.
   const turnData = currentTurnDataInPrompt
     ? currentTurnDataPrompt(redactedMemoryContext, redactedScratchpadContext)
     : undefined;
-  return {
-    botId: bot.id,
-    verbatimMcpServers,
-    threadId: thread.id,
-    runId,
-    usageOperationKind: run.trigger === BACKGROUND_HELPER_TRIGGER ? "subagent" : "answer",
-    routineId: run.routineId,
-    sourceMessageId: run.sourceMessageId,
-    onUsage: async (event) => {
-      await recordUsage(deps.prisma, event, {
-        spaceId: run.spaceId,
-        botId: bot.id,
-        userId: run.userId,
-        runId,
-        parentRunId: runId,
-        operationId: runId,
-      });
-    },
-    prompt: turnData ? `${prompt}\n\n${turnData}` : prompt,
-    ...(speakers &&
-    (run.trigger === "user" || (run.trigger === "follow_up" && sourceMessage?.role === "user"))
-      ? { promptSpeaker: personSpeaker(people, run.userId) }
-      : {}),
-    // Keep an explicit executor override, but let the runtime select
-    // cache-aware context for connections declaring a cache window.
-    contextStrategy: deps.contextStrategy,
-    instructions: userTurnInstructions({
+  const buildRunInstructions = (profile: typeof bot) =>
+    userTurnInstructions({
       botInstructions: [
-        runIdentityInstruction(bot, run.trigger),
+        runIdentityInstruction(profile, run.trigger),
         botEmail
           ? botEmailInstruction(botEmail, {
               // Only the tools this bot has: its owner may turn any of them off.
@@ -250,7 +224,41 @@ function modelTurnRequest(
       userComputer,
     })
       .filter((instruction): instruction is string => Boolean(instruction))
-      .join("\n\n"),
+      .join("\n\n");
+  return {
+    botId: bot.id,
+    verbatimMcpServers,
+    threadId: thread.id,
+    runId,
+    usageOperationKind: run.trigger === BACKGROUND_HELPER_TRIGGER ? "subagent" : "answer",
+    routineId: run.routineId,
+    sourceMessageId: run.sourceMessageId,
+    onUsage: async (event) => {
+      await recordUsage(deps.prisma, event, {
+        spaceId: run.spaceId,
+        botId: bot.id,
+        userId: run.userId,
+        runId,
+        parentRunId: runId,
+        operationId: runId,
+      });
+    },
+    prompt: turnData ? `${prompt}\n\n${turnData}` : prompt,
+    ...(speakers &&
+    (run.trigger === "user" || (run.trigger === "follow_up" && sourceMessage?.role === "user"))
+      ? { promptSpeaker: personSpeaker(people, run.userId) }
+      : {}),
+    // Keep an explicit executor override, but let the runtime select
+    // cache-aware context for connections declaring a cache window.
+    contextStrategy: deps.contextStrategy,
+    instructions: buildRunInstructions(bot),
+    refreshInstructions: async () => {
+      const latest = await deps.prisma.bot.findUnique({
+        where: { id: bot.id },
+        select: { name: true, description: true, instructions: true },
+      });
+      return buildRunInstructions(latest ? { ...bot, ...latest } : bot);
+    },
     history: runtimeHistory,
     currentTurnImages,
     currentRunRequiresImageInput,

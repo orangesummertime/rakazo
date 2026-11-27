@@ -655,6 +655,7 @@ function toAgentTool(
                   executionId,
                   tool.route,
                   {
+                    hasPendingSteering: host.hasPendingSteering,
                     onShellStillRunning: (completion) => {
                       host.pendingShells.push(completion);
                     },
@@ -816,6 +817,7 @@ export interface EventQueue {
 }
 
 export interface ToolHost {
+  hasPendingSteering?: () => Promise<boolean>;
   context?: Partial<AdapterContext>;
   modelFetch?: typeof globalThis.fetch;
   onContextDecision?: PiAgentRuntimeOptions["onContextDecision"];

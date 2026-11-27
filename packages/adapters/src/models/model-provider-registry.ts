@@ -5,6 +5,10 @@ import {
   CLAUDE_CODE_CREDENTIAL_SOURCE,
   CLAUDE_CODE_PROVIDER_ID,
 } from "../providers/cli-model/claude-code/provider-id.js";
+import {
+  MISTRAL_VIBE_MODEL_ID,
+  MISTRAL_VIBE_PROVIDER_ID,
+} from "../providers/cli-model/mistral-vibe/provider-id.js";
 import { OpenRouterUsageLookup } from "./endpoints/openrouter-usage.js";
 
 /**
@@ -65,6 +69,13 @@ const subscriptionNames = {
 };
 
 export const modelProviders = {
+  [MISTRAL_VIBE_PROVIDER_ID]: {
+    displayName: "Mistral Vibe CLI",
+    requiresHostConfiguration: true,
+    recommendedModel: MISTRAL_VIBE_MODEL_ID,
+    deployment: { keyEnv: "MODEL_CLI_API_KEY", defaultModel: MISTRAL_VIBE_MODEL_ID },
+    hostCredentials: { source: "official Vibe CLI", resolvedAtRequest: true },
+  },
   local: { requiresHostConfiguration: true },
   "openai-compatible": { preserveModelOrder: true },
   "openai-codex": {

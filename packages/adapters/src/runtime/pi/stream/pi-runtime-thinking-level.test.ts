@@ -141,7 +141,7 @@ async function runWithModel(
       prompt: "hello",
       instructions: "",
       history: [],
-      tools: builtinAgentTools,
+      tools: builtinAgentTools.filter((tool) => tool.name !== "message_user"),
       model: {
         provider,
         id: modelId,

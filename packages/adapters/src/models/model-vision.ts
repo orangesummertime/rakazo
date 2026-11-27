@@ -5,6 +5,7 @@ import {
   CLAUDE_CODE_PROVIDER_ID,
   claudeCodeModel,
 } from "../providers/cli-model/claude-code/provider.js";
+import { registerNativeVibeCatalog } from "../providers/cli-model/mistral-vibe/provider.js";
 import { liveModelSibling, withLiveImageInput } from "../runtime/pi/models/pi-live-model.js";
 import { registerLocalProvider } from "../runtime/pi/models/pi-local-provider.js";
 import { applyPiModelCompatibility } from "../runtime/pi/models/pi-model-compat.js";
@@ -73,8 +74,12 @@ let catalogModelsCache: Models | undefined;
 
 function catalogModels(): Models {
   // Same catalog the runtime calls, including configured compatible providers.
-  catalogModelsCache ??= registerOpenAiCompatibleCatalog(
-    registerLocalProvider(applyPiModelCompatibility(builtinModels())),
+  catalogModelsCache ??= registerNativeVibeCatalog(
+    registerOpenAiCompatibleCatalog(
+      registerLocalProvider(applyPiModelCompatibility(builtinModels())),
+    ),
+    process.env,
+    true,
   );
   return catalogModelsCache;
 }

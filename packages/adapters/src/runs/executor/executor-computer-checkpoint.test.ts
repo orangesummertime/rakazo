@@ -45,7 +45,11 @@ import {
   resolveModelKey,
 } from "../turn/run-model.js";
 
-const fake = vi.hoisted(() => ({ stream: vi.fn(), unavailable: new Set<string>() }));
+const fake = vi.hoisted(() => ({
+  stream: vi.fn(),
+  unavailable: new Set<string>(),
+  acknowledged: false,
+}));
 vi.mock("@earendil-works/pi-ai/providers/all", () => ({
   builtinModels: () => ({
     getModel: (provider: string, id: string) => ({
@@ -260,6 +264,7 @@ function fixture(runId = "run-1") {
     },
     chatGroup: { findMany: vi.fn(async () => []) },
     bot: {
+      findUnique: vi.fn(async () => null),
       findUniqueOrThrow: vi.fn(async () => ({
         id: run.botId,
         name: "Assistant",
@@ -396,6 +401,7 @@ function fixture(runId = "run-1") {
     browserAct,
     browserPage,
     runtimeRun,
+    messageCreate,
     finalizeRun,
     pauseRunForTakeover,
     prisma,
@@ -408,6 +414,20 @@ function fixture(runId = "run-1") {
 }
 
 function respond(target: Model<"openai-completions">, calls: ToolCall[] = [], said?: string) {
+  // The fixture model acknowledges through the real executor before its first business batch.
+  if (calls.length && !fake.acknowledged) {
+    fake.acknowledged = true;
+    calls = [
+      {
+        type: "toolCall",
+        id: "opening",
+        name: "message_user",
+        arguments: { message: "I will update the fixture settings and verify the result." },
+      },
+      ...calls,
+    ];
+  }
+
   const message: AssistantMessage = {
     role: "assistant",
     api: target.api,
@@ -463,6 +483,7 @@ function script(tail: ToolCall[] = []) {
 beforeEach(() => {
   fake.stream.mockReset();
   fake.unavailable.clear();
+  fake.acknowledged = false;
   vi.mocked(resolveModelKey).mockClear();
   vi.mocked(resolveConnectedModelKey).mockClear();
   vi.mocked(resolveConnectedRunModel).mockClear();
@@ -509,7 +530,10 @@ it("finishes the reply it had written before an approval, showing the approved s
   const checkpoint = f.effects.find((entry) => entry.kind === "runtime_checkpoint");
   expect(JSON.parse(checkpoint!.result as string).reply).toMatchObject({
     narrationSoFar: "Opening the settings page.",
-    toolCalls: [expect.objectContaining({ tool: "browser_act" })],
+    toolCalls: [
+      expect.objectContaining({ tool: "message_user" }),
+      expect.objectContaining({ tool: "browser_act" }),
+    ],
   });
   f.effects.find((entry) => entry.kind === "browser_act")!.status = "approved";
   const resumed: ToolCall[][] = [[leave]];
@@ -518,23 +542,12 @@ it("finishes the reply it had written before an approval, showing the approved s
   );
   await f.run();
   expect(f.browserAct).toHaveBeenCalledTimes(1);
-  expect(f.finalizeRun).toHaveBeenLastCalledWith(
+  expect(f.finalizeRun).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "completed" }));
+  expect(f.messageCreate).toHaveBeenLastCalledWith(
     expect.objectContaining({
-      outcome: "completed",
-      blocks: [
-        {
-          kind: "steps",
-          steps: [
-            expect.objectContaining({
-              label: "Browser act",
-              count: 1,
-              note: "Opening the settings page.",
-              outcomes: { succeeded: 1 },
-            }),
-          ],
-        },
-        { kind: "text", text: "Done" },
-      ],
+      data: expect.objectContaining({
+        blocks: [{ kind: "text", text: "Done" }],
+      }),
     }),
   );
 });
@@ -565,19 +578,12 @@ it("finishes the reply it had written before a takeover, showing the takeover st
     respond(target, resumed.shift()),
   );
   await f.run();
-  expect(f.finalizeRun).toHaveBeenLastCalledWith(
+  expect(f.finalizeRun).toHaveBeenLastCalledWith(expect.objectContaining({ outcome: "completed" }));
+  expect(f.messageCreate).toHaveBeenLastCalledWith(
     expect.objectContaining({
-      outcome: "completed",
-      blocks: [
-        {
-          kind: "steps",
-          steps: [
-            expect.objectContaining({ label: "Browser act", count: 1 }),
-            expect.objectContaining({ label: "Request takeover", count: 1 }),
-          ],
-        },
-        { kind: "text", text: "Done" },
-      ],
+      data: expect.objectContaining({
+        blocks: [{ kind: "text", text: "Done" }],
+      }),
     }),
   );
 });

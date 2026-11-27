@@ -45,6 +45,7 @@ export function buildTurnCheckpoint(input: {
   restoringCalls: boolean;
   tools: readonly AgentTool[];
   pendingToolCallId: string;
+  acknowledgementState?: TurnCheckpoint["acknowledgementState"];
   toolCallCount: number;
   computerMode?: ComputerModeCheckpoint;
   mainModelConfig: AgentRunModel;
@@ -93,6 +94,7 @@ export function buildTurnCheckpoint(input: {
     model: input.modelId,
     systemPrompt: input.systemPrompt,
     pendingToolCallId: input.pendingToolCallId,
+    acknowledgementState: input.acknowledgementState,
     ...(toolCallCount > 0 && { toolCallCount }),
     executionMode: sequential ? ("sequential" as const) : ("parallel" as const),
     messages: messages as Message[],
