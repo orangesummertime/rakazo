@@ -1,3 +1,5 @@
+> **production-custom flavor:** task acknowledgement/steering fixes, persistent browser extensions, and official Mistral Vibe CLI integration. See [FLAVOR.md](FLAVOR.md) for changes, setup and acceptance. Upstream documentation follows below.
+
 # Rakazo
 
 [English](./README.md) | [简体中文](./README.zh-CN.md) | [日本語](./README.ja.md)
