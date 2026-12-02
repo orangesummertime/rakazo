@@ -5,7 +5,7 @@ import pathlib
 import tempfile
 import unittest
 from types import SimpleNamespace
-from backend import Session
+from backend import Session, digest
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
@@ -13,6 +13,149 @@ class RecoveryTests(unittest.IsolatedAsyncioTestCase):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
         self.root = pathlib.Path(self.directory.name)
+
+    def live_fixture(self, key):
+        session = Session(self.root, 'unused', key)
+        request = dict(stepId='step', tools=[], results=[], model='test', thinking='high',
+                       contextWindow=1048576, system='rules', messages=[])
+        session.state.update(session='native-session', system='rules', turn='native-turn',
+                             configuration=Session.configuration(request), tools=digest([]))
+        session.rpc = SimpleNamespace(process=SimpleNamespace(returncode=None))
+        async def snapshot(*, commit=True):
+            return 'original answer', {'outputTokens': 3}, 'original reasoning'
+        async def close():
+            session.rpc = None
+        session.snapshot = snapshot
+        session.close = close
+        return session, request
+
+    async def test_reset_subscriber_does_not_lose_terminal_result_or_regenerate_retry(self):
+        session, request = self.live_fixture('reset-peer')
+        session.history_changed()
+        await session.events.put({'type': 'completed', 'turn': {'id': 'native-turn', 'status': 'completed'}})
+        async def lost_peer(value):
+            raise ConnectionResetError('test subscriber reset')
+        await session.step(request, lost_peer)
+        self.assertIsNone(session.rpc)
+        replay = []
+        restored = Session(self.root, 'unused', 'reset-peer')
+        await restored.step({'stepId': request['stepId']}, self.sender(replay))
+        self.assertEqual(replay[0]['type'], 'complete')
+        self.assertEqual(replay[0]['text'], 'original answer')
+
+    async def test_concurrent_same_step_reconnect_gets_persisted_result(self):
+        session, request = self.live_fixture('concurrent-retry')
+        started = asyncio.Event()
+        original_snapshot = session.snapshot
+        async def snapshot(*, commit=True):
+            started.set()
+            return await original_snapshot(commit=commit)
+        session.snapshot = snapshot
+        first = []
+        retry = []
+        one = asyncio.create_task(session.step(request, self.sender(first)))
+        session.history_changed()
+        await started.wait()
+        two = asyncio.create_task(session.step(request, self.sender(retry)))
+        await session.events.put({'type': 'completed', 'turn': {'id': 'native-turn', 'status': 'completed'}})
+        await asyncio.gather(one, two)
+        self.assertEqual(retry, [session.state['responses']['step']])
+        self.assertEqual(retry[0]['text'], 'original answer')
+
+    async def test_history_update_burst_coalesces_before_terminal_delivery(self):
+        session, request = self.live_fixture('update-burst')
+        reads = []
+        original_snapshot = session.snapshot
+        async def snapshot(*, commit=True):
+            reads.append(commit)
+            return await original_snapshot(commit=commit)
+        session.snapshot = snapshot
+        for _ in range(1000):
+            session.history_changed()
+        self.assertEqual(session.events.qsize(), 1)
+        await session.events.put({'type': 'completed', 'turn': {'id': 'native-turn', 'status': 'completed'}})
+        sent = []
+        await session.step(request, self.sender(sent))
+        self.assertEqual(reads, [False, True])
+        self.assertEqual(sent[-1]['text'], 'original answer')
+
+    async def test_historical_view_never_overwrites_acknowledged_executor_receipt(self):
+        session, request = self.live_fixture('historical-view')
+        original = {'content': [{'type': 'text', 'text': 'original receipt'}], 'isError': False}
+        session.state['calls']['finished'] = {'status': 'result', 'result': original}
+        request['results'] = [{'id': 'finished', 'output': {'content': [], 'isError': False}}]
+        await session.events.put({'type': 'completed', 'turn': {'id': 'native-turn', 'status': 'completed'}})
+        await session.step(request, self.sender([]))
+        restored = Session(self.root, 'unused', 'historical-view')
+        self.assertEqual(restored.state['calls']['finished']['result'], original)
+        self.assertIn('finished', restored.state['receiptViews'])
+
+    async def test_conflicting_live_unacknowledged_receipts_still_fail(self):
+        session, request = self.live_fixture('real-conflict')
+        original = {'content': [{'type': 'text', 'text': 'actual receipt'}]}
+        session.state['calls']['live'] = {'status': 'result', 'result': original}
+        session.futures['live'] = asyncio.get_running_loop().create_future()
+        request['results'] = [{'id': 'live', 'output': {'content': []}}]
+        with self.assertRaisesRegex(RuntimeError, 'Conflicting executor receipts'):
+            await session.step(request, self.sender([]))
+        self.assertEqual(session.state['calls']['live']['result'], original)
+        self.assertIsNone(session.rpc)
+
+    async def test_error_teardown_holds_the_step_lock_before_reconnect(self):
+        session, request = self.live_fixture('teardown-order')
+        closing = asyncio.Event()
+        finish_close = asyncio.Event()
+        async def close():
+            self.assertTrue(session.lock.locked())
+            closing.set()
+            await finish_close.wait()
+            session.rpc = None
+        session.close = close
+        session.state['cancelled'] = True
+        task = asyncio.create_task(session.step(request, self.sender([])))
+        await closing.wait()
+        self.assertTrue(session.lock.locked())
+        finish_close.set()
+        with self.assertRaisesRegex(RuntimeError, 'cancelled'):
+            await task
+
+    async def test_suspend_stops_a_silent_step_without_waiting_for_inference(self):
+        session, request = self.live_fixture('silent-suspend')
+        started = asyncio.Event()
+        original_step = session._step
+        async def step(value, send):
+            started.set()
+            await original_step(value, send)
+        session._step = step
+        task = asyncio.create_task(session.step(request, self.sender([])))
+        await started.wait()
+        await session.stop()
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertIsNone(session.rpc)
+        self.assertIsNone(session.step_task)
+        self.assertFalse(session.suspending)
+        self.assertFalse(session.state.get('cancelled', False))
+        self.assertEqual(session.state['activeStep'], 'step')
+
+    async def test_cancel_before_native_initialization_finishes_is_durable(self):
+        session = Session(self.root, 'unused', 'cancel-opening')
+        started = asyncio.Event()
+        hold = asyncio.Event()
+        async def open_native(value):
+            started.set()
+            await hold.wait()
+        async def close():
+            self.assertTrue(session.lock.locked())
+        session.open = open_native
+        session.close = close
+        request = dict(stepId='step', tools=[], results=[], model='test', thinking='high', contextWindow=1048576)
+        task = asyncio.create_task(session.step(request, self.sender([])))
+        await started.wait()
+        await session.stop(cancelled=True)
+        with self.assertRaises(asyncio.CancelledError):
+            await task
+        self.assertTrue(Session(self.root, 'unused', 'cancel-opening').state['cancelled'])
 
     async def test_lost_handoff_response_replays_original_immutable_call(self):
         session = Session(self.root, 'unused', 'run-one')

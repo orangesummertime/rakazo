@@ -48,9 +48,29 @@ class Session:
         self.futures: dict[str, asyncio.Future] = {}
         self.events: asyncio.Queue = asyncio.Queue()
         self.pump: asyncio.Task | None = None
+        self.history_change_queued = False
+        self.step_task: asyncio.Task | None = None
+        self.control_lock = asyncio.Lock()
+        self.suspending = False
 
     def save(self) -> None:
         persist(self.path, self.state)
+
+    def history_changed(self) -> None:
+        # An update means "read the latest projection", not "read this old version".
+        # Keep at most one pending read while snapshots and native generation overlap.
+        if not self.history_change_queued:
+            self.history_change_queued = True
+            self.events.put_nowait({'type': 'changed'})
+
+    @staticmethod
+    async def deliver(send, value: dict) -> None:
+        try:
+            await send(value)
+        except (ConnectionClosed, ConnectionError):
+            # Losing a subscriber is not losing the computation. Persist its original
+            # terminal response so the next identical step can collect it exactly once.
+            pass
 
     async def tool(self, params: dict) -> dict:
         ident = params['callId']
@@ -72,6 +92,7 @@ class Session:
     async def open(self, request: dict) -> bool:
         recovered = bool(self.state.get('session'))
         self.events = asyncio.Queue()
+        self.history_change_queued = False
         home = self.root / 'home'
         vhome = home / '.vibe'
         work = self.root / 'work'
@@ -130,7 +151,7 @@ class Session:
                 await self.events.put({'type': 'disconnected'})
                 return
             elif method in ('history/entryAdded', 'history/entryUpdated'):
-                await self.events.put({'type': 'changed'})
+                self.history_changed()
 
     async def inject(self, blocks: list[dict]) -> None:
         if blocks and self.state.get('turn') and self.futures:
@@ -183,110 +204,147 @@ class Session:
 
     async def step(self, request: dict, send) -> None:
         async with self.lock:
-            if self.state.get('cancelled'):
-                raise RuntimeError('This native run was cancelled')
-            step_id = request['stepId']
-            cached = self.state['responses'].get(step_id)
-            if cached:
-                await send(cached)
-                return
-            restart = (self.rpc is None or self.rpc.process.returncode is not None or
-                       self.state.get('tools') != digest(request['tools']) or
-                       self.state.get('configuration') != self.configuration(request))
-            print(json.dumps({"bridgeStep": step_id, "restart": restart, "rpc": self.rpc is not None, "futures": len(self.futures), "changedTools": self.state.get("tools") != digest(request["tools"])}), flush=True)
-            if restart and self.rpc:
+            self.step_task = asyncio.current_task()
+            try:
+                await self._step(request, send)
+            except asyncio.CancelledError:
                 await self.close()
-            previous_step = self.state.get('activeStep')
-            previous_turn = self.state.get('activeTurn')
-            recovered = await self.open(request) if restart else False
-            for result in request['results']:
-                call = self.state['calls'].get(result['id'])
-                if call:
-                    if call.get('status') == 'result' and call['result'] != result['output']:
+                raise
+            except Exception as exc:
+                # Teardown belongs to the same critical section as the failed step.
+                # A reconnect must never start against an RPC being closed by its predecessor.
+                self.state['lastError'] = {'type': type(exc).__name__, 'message': str(exc)}
+                self.save()
+                await self.close()
+                raise
+            finally:
+                self.step_task = None
+
+    async def stop(self, *, cancelled: bool = False) -> None:
+        async with self.control_lock:
+            self.suspending = True
+            try:
+                if cancelled:
+                    self.state['cancelled'] = True
+                    self.save()
+                # Do not wait indefinitely for a stalled inference to finish. Its
+                # owner cleans up under the step lock; the durable ledger survives.
+                if self.step_task and self.step_task is not asyncio.current_task():
+                    self.step_task.cancel()
+                async with self.lock:
+                    await self.close()
+            finally:
+                self.suspending = False
+
+    async def _step(self, request: dict, send) -> None:
+        if self.state.get('cancelled'):
+            raise RuntimeError('This native run was cancelled')
+        if self.suspending:
+            raise RuntimeError('Native run is suspending; resume the same durable model step')
+        step_id = request['stepId']
+        cached = self.state['responses'].get(step_id)
+        if cached:
+            await self.deliver(send, cached)
+            return
+        restart = (self.rpc is None or self.rpc.process.returncode is not None or
+                   self.state.get('tools') != digest(request['tools']) or
+                   self.state.get('configuration') != self.configuration(request))
+        print(json.dumps({"bridgeStep": step_id, "restart": restart, "rpc": self.rpc is not None, "futures": len(self.futures), "changedTools": self.state.get("tools") != digest(request["tools"])}), flush=True)
+        if restart and self.rpc:
+            await self.close()
+        previous_step = self.state.get('activeStep')
+        previous_turn = self.state.get('activeTurn')
+        recovered = await self.open(request) if restart else False
+        for result in request['results']:
+            call = self.state['calls'].get(result['id'])
+            if call:
+                if call.get('status') == 'result' and call['result'] != result['output']:
+                    if result['id'] in self.futures and not self.futures[result['id']].done():
                         raise RuntimeError('Conflicting executor receipts for the same native call')
-                    call.update(status='result', result=result['output'])
-            self.save()  # Results survive death before their RPC acknowledgement.
-            pending = [c for c in self.state['calls'].values() if c['status'] == 'waiting']
-            last_turn = (getattr(self, 'resumed_state', {}).get('turns') or [{}])[-1]
-            if (recovered and previous_step == step_id and previous_turn and not pending and
-                    last_turn.get('id') == previous_turn and last_turn.get('status') == 'completed'):
-                text, usage, thinking = await self.snapshot()
+                    # Completed executor receipts are immutable authority. Full-history
+                    # replay may render old tool results differently after a checkpoint;
+                    # it must not replace an acknowledged receipt or fail a later call.
+                    changes = self.state.setdefault('receiptViews', {})
+                    changes[result['id']] = digest(result['output'])
+                    continue
+                call.update(status='result', result=result['output'])
+        self.save()  # Results survive death before their RPC acknowledgement.
+        pending = [c for c in self.state['calls'].values() if c['status'] == 'waiting']
+        last_turn = (getattr(self, 'resumed_state', {}).get('turns') or [{}])[-1]
+        if (recovered and previous_step == step_id and previous_turn and not pending and
+                last_turn.get('id') == previous_turn and last_turn.get('status') == 'completed'):
+            text, usage, thinking = await self.snapshot()
+            await self.respond(step_id, {'type': 'complete', 'text': text,
+                                         'usage': usage, 'thinking': thinking}, send)
+            await self.close()
+            return
+        self.state['activeStep'] = step_id
+        self.state['activeTurn'] = self.state.get('turn')
+        self.save()
+        if recovered and pending:
+            text, usage, thinking = await self.snapshot()
+            await self.respond(step_id, {'type': 'handoff', 'calls': pending, 'text': text,
+                                         'usage': usage, 'thinking': thinking}, send)
+            return
+        delta = [m for m in request['messages'] if m['identity'] not in self.state['seen']]
+        blocks = [block for message in delta for block in message['blocks']]
+        if self.state['system'] != request['system']:
+            await self.inject(request['systemUpdate'])
+            self.state['system'] = request['system']
+        if recovered:
+            await self.inject(request['systemUpdate'] + request['recovery'] + blocks)
+            blocks = request['continue']
+        elif self.futures:
+            await self.inject(blocks)
+            for ident, future in list(self.futures.items()):
+                call = self.state['calls'][ident]
+                if call['status'] == 'result' and not future.done():
+                    future.set_result(call['result'])
+            blocks = []
+        self.state['seen'] = list(dict.fromkeys(self.state['seen'] + [m['identity'] for m in delta]))
+        self.save()
+        if blocks:
+            started = await self.rpc.request('turn/start', {
+                'sessionId': self.state['session'], 'message': blocks,
+            })
+            self.state['turn'] = started['turn']['id']
+            self.state['activeTurn'] = self.state['turn']
+            self.save()
+        streamed = ''
+        streamed_thinking = ''
+        while True:
+            event = await self.events.get()
+            if event['type'] == 'disconnected':
+                raise RuntimeError('Official Vibe disconnected; retry the same durable model step')
+            if event['type'] == 'changed':
+                self.history_change_queued = False
+                text, _usage, thinking = await self.snapshot(commit=False)
+                if thinking and thinking != streamed_thinking:
+                    streamed_thinking = thinking
+                    await self.deliver(send, {'type': 'thinking', 'thinking': thinking})
+                if text and text != streamed:
+                    streamed = text
+                    await self.deliver(send, {'type': 'text', 'text': text})
+                continue
+            if event['type'] == 'completed' and event['turn']['id'] != self.state.get('turn'):
+                continue  # A resume may publish the interrupted OLD turn's terminal event.
+            text, usage, thinking = await self.snapshot()
+            if event['type'] == 'tool':
+                call = event['call']
+                if call['status'] != 'waiting':
+                    continue
+                await self.respond(step_id, {'type': 'handoff', 'calls': [call],
+                                             'text': text, 'usage': usage, 'thinking': thinking}, send)
+                return
+            if event['type'] == 'completed':
+                turn = event['turn']
+                self.state['turn'] = None
+                if turn['status'] not in ('completed',):
+                    raise RuntimeError('Official Vibe turn failed: ' + json.dumps(turn))
                 await self.respond(step_id, {'type': 'complete', 'text': text,
                                              'usage': usage, 'thinking': thinking}, send)
                 await self.close()
                 return
-            self.state['activeStep'] = step_id
-            self.state['activeTurn'] = self.state.get('turn')
-            self.save()
-            if recovered and pending:
-                text, usage, thinking = await self.snapshot()
-                await self.respond(step_id, {'type': 'handoff', 'calls': pending, 'text': text,
-                                             'usage': usage, 'thinking': thinking}, send)
-                return
-            delta = [m for m in request['messages'] if m['identity'] not in self.state['seen']]
-            blocks = [block for message in delta for block in message['blocks']]
-            if self.state['system'] != request['system']:
-                await self.inject(request['systemUpdate'])
-                self.state['system'] = request['system']
-            if recovered:
-                await self.inject(request['systemUpdate'] + request['recovery'] + blocks)
-                blocks = request['continue']
-            elif self.futures:
-                await self.inject(blocks)
-                for ident, future in list(self.futures.items()):
-                    call = self.state['calls'][ident]
-                    if call['status'] == 'result' and not future.done():
-                        future.set_result(call['result'])
-                blocks = []
-            self.state['seen'] = list(dict.fromkeys(self.state['seen'] + [m['identity'] for m in delta]))
-            self.save()
-            if blocks:
-                started = await self.rpc.request('turn/start', {
-                    'sessionId': self.state['session'], 'message': blocks,
-                })
-                self.state['turn'] = started['turn']['id']
-                self.state['activeTurn'] = self.state['turn']
-                self.save()
-            streamed = ''
-            streamed_thinking = ''
-            while True:
-                event = await self.events.get()
-                if event['type'] == 'disconnected':
-                    raise RuntimeError('Official Vibe disconnected; retry the same durable model step')
-                if event['type'] == 'changed':
-                    text, _usage, thinking = await self.snapshot(commit=False)
-                    if thinking and thinking != streamed_thinking:
-                        streamed_thinking = thinking
-                        try:
-                            await send({'type': 'thinking', 'thinking': thinking})
-                        except ConnectionClosed:
-                            pass
-                    if text and text != streamed:
-                        streamed = text
-                        try:
-                            await send({'type': 'text', 'text': text})
-                        except ConnectionClosed:
-                            pass  # Finish and persist the original step for exact retry replay.
-                    continue
-                if event['type'] == 'completed' and event['turn']['id'] != self.state.get('turn'):
-                    continue  # A resume may publish the interrupted OLD turn's terminal event.
-                text, usage, thinking = await self.snapshot()
-                if event['type'] == 'tool':
-                    call = event['call']
-                    if call['status'] != 'waiting':
-                        continue
-                    await self.respond(step_id, {'type': 'handoff', 'calls': [call],
-                                                 'text': text, 'usage': usage, 'thinking': thinking}, send)
-                    return
-                if event['type'] == 'completed':
-                    turn = event['turn']
-                    self.state['turn'] = None
-                    if turn['status'] not in ('completed',):
-                        raise RuntimeError('Official Vibe turn failed: ' + json.dumps(turn))
-                    await self.respond(step_id, {'type': 'complete', 'text': text,
-                                                 'usage': usage, 'thinking': thinking}, send)
-                    await self.close()
-                    return
 
     async def respond(self, step_id: str, response: dict, send) -> None:
         before = self.state['usage']
@@ -299,10 +357,7 @@ class Session:
         self.state['activeStep'] = None
         self.state['activeTurn'] = None
         self.save()  # A lost websocket response is replayed, not regenerated.
-        try:
-            await send(response)
-        except ConnectionClosed:
-            pass  # The completed response is durable; finish child cleanup even without a peer.
+        await self.deliver(send, response)
 
     async def close(self) -> None:
         if self.rpc:
@@ -331,33 +386,21 @@ async def main() -> None:
             session = sessions.setdefault(key, Session(root, executable, key))
             if value['type'] == 'step':
                 await session.step(value, send)
-            elif value['type'] == 'suspend':
-                await session.close()
+            elif value['type'] in ('suspend', 'cancel'):
+                await session.stop(cancelled=value['type'] == 'cancel')
                 await send({'type': 'accepted'})
-            elif value['type'] in ('cancel', 'steer'):
-                if value['type'] == 'cancel':
-                    session.state['cancelled'] = True
-                    session.save()
+            elif value['type'] == 'steer':
                 if session.rpc and session.state.get('turn'):
-                    method = 'turn/interrupt' if value['type'] == 'cancel' else 'turn/steer'
                     params = {'sessionId': session.state['session'],
-                              'expectedTurnId': session.state['turn']}
-                    if value['type'] == 'steer':
-                        params['message'] = value['blocks']
-                    await session.rpc.request(method, params)
-                if value['type'] == 'cancel':
-                    await session.close()
+                              'expectedTurnId': session.state['turn'], 'message': value['blocks']}
+                    await session.rpc.request('turn/steer', params)
                 await send({'type': 'accepted'})
         except ConnectionClosed:
             return  # The durable response is retained for the next identical step.
         except Exception as exc:
-            if 'session' in locals():
-                session.state['lastError'] = {'type': type(exc).__name__, 'message': str(exc)}
-                session.save()
-                await session.close()  # A failed native turn must reopen on retry, not wait without events.
             try:
                 await send({'type': 'error', 'error': str(exc)})
-            except ConnectionClosed:
+            except (ConnectionClosed, ConnectionError):
                 return
 
     stop = asyncio.get_running_loop().create_future()
