@@ -9,10 +9,11 @@ import type {
 import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import WebSocket from "ws";
 import { registerModelRunControl } from "../../../runtime/pi/pi-model-run-scope.js";
+import { reportModelStreamActivity } from "../../../runtime/pi/stream/pi-runtime-stream.js";
 import { nativeVibeRequest } from "./frames.js";
 
 interface NativeResponse {
-  type: "handoff" | "complete" | "error" | "text" | "thinking";
+  type: "handoff" | "complete" | "error" | "text" | "thinking" | "activity";
   error?: string;
   text?: string;
   thinking?: string;
@@ -119,6 +120,10 @@ export function streamNativeVibe(
         socket.on("message", (raw) => {
           try {
             const value = JSON.parse(raw.toString()) as NativeResponse;
+            if (value.type === "activity") {
+              reportModelStreamActivity(options.signal);
+              return;
+            }
             if (value.type === "thinking") {
               appendThinking(value.thinking ?? "");
               return;

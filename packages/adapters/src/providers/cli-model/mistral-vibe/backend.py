@@ -52,6 +52,7 @@ class Session:
         self.step_task: asyncio.Task | None = None
         self.control_lock = asyncio.Lock()
         self.suspending = False
+        self.pending_projection: str | None = None
 
     def save(self) -> None:
         persist(self.path, self.state)
@@ -99,14 +100,22 @@ class Session:
         vhome.mkdir(parents=True, exist_ok=True)
         work.mkdir(exist_ok=True)
         (vhome / 'config.toml').write_text(
-            'active_model = "rakazo-model"\nenable_telemetry = false\n[[models]]\n'
+            'active_model = "rakazo-model"\nenable_telemetry = false\n'
+            # Recover an upstream stall inside the CLI, before the outer 180s
+            # idle watchdog aborts its subscriber. This is not a generation cap.
+            'api_timeout = 120.0\napi_stream_idle_timeout = 60.0\n'
+            'api_retry_max_elapsed_time = 120.0\n[[models]]\n'
             'name = ' + json.dumps(request['model']) + '\nprovider = "mistral"\n'
             'alias = "rakazo-model"\nmax_context_length = ' + str(request['contextWindow']) +
             '\nauto_compact_threshold = ' + str(request['contextWindow']) +
             '\nsupports_images = true\nthinking = ' + json.dumps(request['thinking']) + '\n')
         env = dict(os.environ, HOME=str(home), VIBE_HOME=str(vhome))
         env.pop('MODEL_CLI_TRANSPORT_KEY', None)
-        tools = [{'namespace': 'rakazo', 'name': t['name'], 'description': t['description'],
+        # Pre-upgrade journals already contain a plugin group named rakazo.
+        # A distinct direct namespace avoids duplicating that persisted group,
+        # without editing the journal or dropping any original tool/receipt.
+        namespace = self.state.get('toolNamespace', 'rakazo_native' if recovered else 'rakazo')
+        tools = [{'namespace': namespace, 'name': t['name'], 'description': t['description'],
                   'inputSchema': t['parameters'], 'outputSchema': None} for t in request['tools']]
         self.rpc = NativeRpc(self.executable, env, str(work), tools, self.tool)
         await self.rpc.start()
@@ -129,6 +138,8 @@ class Session:
         if configured.get('rejected'):
             raise RuntimeError('Official Vibe rejected the selected model reasoning settings')
         self.state['configuration'] = self.configuration(request)
+        self.state['toolExposure'] = 'direct'
+        self.state['toolNamespace'] = namespace
         self.resumed_state = opened['state']
         self.state['tools'] = digest(request['tools'])
         self.state['system'] = request['system']
@@ -179,7 +190,18 @@ class Session:
         text = []
         thinking = []
         reasoning = self.state.setdefault('reasoning', {})
+        pending = []
         for entry in entries:
+            if entry.get('type') in ('reasoning', 'message'):
+                outcome = (entry.get('outcome') or {}).get('type')
+                if outcome == 'discarded':
+                    continue
+                if entry.get('generationStatus', entry.get('generation_status')) == 'in_progress' and outcome != 'committed':
+                    # Official upstream retries can discard and replace a partial
+                    # generation. Pi's output is append-only: publish settled text,
+                    # and signal genuine pending token activity separately.
+                    pending.append(entry)
+                    continue
             if entry.get('type') == 'reasoning':
                 value = entry.get('text', '')
                 before = reasoning.get(entry['id'], '')
@@ -200,6 +222,7 @@ class Session:
             if commit:
                 self.state['text'][entry['id']] = current
         usage = snapshot['state']['session'].get('tokenUsage', {})
+        self.pending_projection = digest(pending) if pending else None
         return ''.join(text), usage, ''.join(thinking)
 
     async def step(self, request: dict, send) -> None:
@@ -312,6 +335,7 @@ class Session:
             self.save()
         streamed = ''
         streamed_thinking = ''
+        pending_projection = None
         while True:
             event = await self.events.get()
             if event['type'] == 'disconnected':
@@ -319,6 +343,9 @@ class Session:
             if event['type'] == 'changed':
                 self.history_change_queued = False
                 text, _usage, thinking = await self.snapshot(commit=False)
+                if self.pending_projection and self.pending_projection != pending_projection:
+                    pending_projection = self.pending_projection
+                    await self.deliver(send, {'type': 'activity'})
                 if thinking and thinking != streamed_thinking:
                     streamed_thinking = thinking
                     await self.deliver(send, {'type': 'thinking', 'thinking': thinking})

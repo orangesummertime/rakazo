@@ -9,6 +9,23 @@ from backend import Session, digest
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    async def test_retried_generation_discards_provisional_text_without_rewriting_subscriber(self):
+        session = Session(self.root, 'unused', 'projection-retry')
+        session.state['session'] = 'native-session'
+        entry = dict(id='entry-1', type='message', role='assistant',
+                     generationStatus='in_progress', content=[dict(type='text', text='FAILED-PARTIAL')])
+        async def request(method, params):
+            return {'state': {'session': {}, 'history': [entry]}}
+        session.rpc = SimpleNamespace(request=request)
+        text, _, _ = await session.snapshot(commit=False)
+        self.assertEqual(text, '')
+        self.assertIsNotNone(session.pending_projection)
+        entry.update(generationStatus='completed', outcome={'type': 'discarded'})
+        self.assertEqual((await session.snapshot())[0], '')
+        entry.update(outcome={'type': 'committed'}, content=[dict(type='text', text='RECOVERED')])
+        self.assertEqual((await session.snapshot())[0], 'RECOVERED')
+        self.assertNotIn('FAILED-PARTIAL', json.dumps(session.state))
+
     def setUp(self):
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)

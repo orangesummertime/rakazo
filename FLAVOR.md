@@ -41,6 +41,8 @@ The packaged catalog entry targets the model above; its availability depends on 
 
 The native service persists sessions, original tool callbacks and executor receipts. A normal tool handoff is **not cancellation**. After a native-process interruption, recovery opens a new turn in the same native session with durable actual receipts; it does not claim to reattach a lost in-flight callback or re-execute a completed action. Preserve this state together with Rakazo's run/checkpoint/effect records during upgrades.
 
+Tools are exposed directly through the official agent socket using reversible `rz_` aliases, avoiding extra search/code-generation turns and collisions with Vibe's built-in names. Callbacks still reach the original Rakazo tool names, executor and approvals. Pre-upgrade sessions retain their native IDs and receipts through a separate direct namespace. Genuine native generation activity refreshes the stream watchdog without inventing reply text; provisional output discarded during an upstream retry is not published as the final answer. Upgrade the CLI service, API and worker together for this activity protocol.
+
 The target model supports native effort values `none`, `low`, `high`, `xhigh`, `max`. The catalog advertises those supported levels; Pi's normal upward clamp maps an existing `medium` request to `high`, and `minimal` to `low`, without reducing requested effort. `off` maps to native `none`.
 
 Use upstream deployment documentation for the main application. This repository contains code and reusable instructions, not a hosted installation's credentials, chat history, browser profiles, or private deployment configuration.

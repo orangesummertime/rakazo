@@ -36,6 +36,13 @@ export function isCodexModel(model: Pick<Model<Api>, "api" | "provider">): boole
 /** Abort reason recorded when a model stream goes silent past the idle bound. */
 export const MODEL_STREAM_IDLE_TIMEOUT_MESSAGE = "Model stream idle timeout";
 
+const providerActivity = new WeakMap<AbortSignal, () => void>();
+
+/** Genuine provider progress, not a keepalive timer or fabricated assistant text. */
+export function reportModelStreamActivity(signal: AbortSignal | undefined): void {
+  if (signal) providerActivity.get(signal)?.();
+}
+
 export interface StreamIdleWatchdog {
   signal: AbortSignal;
   /** Re-arms the idle bound; invoke on response headers and each delivered event. */
@@ -81,6 +88,7 @@ export function modelStreamIdleWatchdog(
     if (timer !== undefined) clearTimeout(timer);
     timer = undefined;
     upstream?.removeEventListener("abort", onUpstreamAbort);
+    providerActivity.delete(controller.signal);
   };
 
   // Nothing arms the timer before a successful response's headers land: the
@@ -92,6 +100,7 @@ export function modelStreamIdleWatchdog(
     timer = undefined;
     arm();
   };
+  providerActivity.set(controller.signal, ping);
 
   const describeTimeout = (message: AssistantMessage): AssistantMessage =>
     timedOut && message.stopReason === "aborted"

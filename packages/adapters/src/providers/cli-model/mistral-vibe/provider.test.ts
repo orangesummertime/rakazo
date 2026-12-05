@@ -84,6 +84,7 @@ describe("official native Vibe adapter", () => {
     server.on("connection", (socket) =>
       socket.on("message", (raw) => {
         requests.push(JSON.parse(raw.toString()));
+        socket.send(JSON.stringify({ type: "activity" }));
         socket.send(JSON.stringify({ type: "thinking", thinking: "Plan internally" }));
         socket.send(JSON.stringify({ type: "text", text: "Working" }));
         socket.send(JSON.stringify({ type: "text", text: "Working now." }));

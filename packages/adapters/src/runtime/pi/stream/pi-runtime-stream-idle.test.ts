@@ -18,6 +18,7 @@ import {
   MODEL_STREAM_IDLE_TIMEOUT_MESSAGE,
   modelStreamIdleWatchdog,
   reliableModelStream,
+  reportModelStreamActivity,
 } from "./pi-runtime-stream.js";
 
 function assistantMessage(overrides: Partial<AssistantMessage> = {}): AssistantMessage {
@@ -57,6 +58,21 @@ describe("Model stream idle watchdog", () => {
   afterEach(() => {
     vi.useRealTimers();
     vi.unstubAllEnvs();
+  });
+
+  it("counts actual provider activity without emitting text or extending silent streams", async () => {
+    vi.useFakeTimers();
+    const watchdog = modelStreamIdleWatchdog(undefined, 100);
+    watchdog.ping();
+    await vi.advanceTimersByTimeAsync(80);
+    reportModelStreamActivity(watchdog.signal);
+    await vi.advanceTimersByTimeAsync(80);
+    expect(watchdog.signal.aborted).toBe(false);
+    await vi.advanceTimersByTimeAsync(21);
+    expect(watchdog.signal.aborted).toBe(true);
+    watchdog.dispose();
+    reportModelStreamActivity(watchdog.signal);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   it("allows prolonged inactivity when the idle timeout is disabled", async () => {

@@ -6,6 +6,7 @@ import json
 import os
 import pathlib
 import signal
+import tempfile
 from collections.abc import Awaitable, Callable
 from typing import Any
 
@@ -40,15 +41,17 @@ class NativeRpc:
             self.pending.pop(ident, None)
 
     async def start(self) -> Any:
-        plugin = pathlib.Path(self.cwd) / "native-plugins" / "rakazo"
-        plugin.mkdir(parents=True, exist_ok=True)
-        (plugin / "plugin.json").write_text(json.dumps({
-            "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
-            "name": "rakazo", "version": "0.1.0",
-            "extensions": {"ai.mistral.vibe": {"schemaVersion": 1}},
-        }))
+        # initialize.clientToolDefinitions in Vibe 3.1.4 exposes tools only via
+        # search/run_typescript. The official agent socket supports direct tools:
+        # the model calls Rakazo's original executor without an extra model loop.
+        self.socket_root = tempfile.TemporaryDirectory(prefix="rakazo-agent-")
+        socket_path = pathlib.Path(self.socket_root.name) / "agent.sock"
+        self.agent_server = await asyncio.start_unix_server(
+            self.agent_connection, path=str(socket_path))
+        socket_path.chmod(0o600)
+        arguments = ["--agent-socket", str(socket_path)]
         self.process = await asyncio.create_subprocess_exec(
-            self.executable, "--additional-builtin-plugin-root", str(plugin.parent),
+            self.executable, *arguments,
             cwd=self.cwd, env=self.env, stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
             start_new_session=True,
@@ -57,12 +60,46 @@ class NativeRpc:
         self.stderr_reader = asyncio.create_task(self._read_stderr())
         result = await self.request("initialize", {
             "clientInfo": {"name": "rakazo-native-cli", "version": "0.1.0", "entrypoint": "programmatic"},
-            "capabilities": {"clientTools": ["tools/call"],
-                             "agentPlugins": [{"name": "rakazo", "root": str(plugin)}],
-                             "clientToolDefinitions": self.tools},
+            "capabilities": {},
         })
         await self.send({"jsonrpc": "2.0", "method": "initialized", "params": {}})
         return result
+
+    async def agent_connection(self, reader, writer) -> None:
+        task = asyncio.current_task()
+        self.tasks.add(task)
+        try:
+            message = json.loads(await anext(self.lines(reader)))
+            params = message.get("params", {})
+            if message["method"] == "agent/initialize":
+                result = {"protocolVersion": 2, "workspace": None, "python": None,
+                          # Vibe rejects direct names that collide with its builtins
+                          # (read_file, shell, etc.), even across namespaces. Export
+                          # reversible aliases; never replace the original executor.
+                          "tools": [dict(tool, name="rz_" + tool['name'], modelAccess="direct")
+                                    for tool in self.tools],
+                          "instructions": "Use the supplied rz_ tools directly; they are the original Rakazo tools, and their original executor handles actions and approvals."}
+            elif message["method"] == "tools/call":
+                name = params["name"].split(".", 1)[1].removeprefix("rz_")
+                result = await self.on_tool({"callId": params["callbackId"],
+                                             "name": "rakazo." + name,
+                                             "input": params["input"]})
+            else:
+                raise RuntimeError("Unexpected agent socket method " + message["method"])
+            reply = {"jsonrpc": "2.0", "id": message["id"], "result": result}
+            writer.write((json.dumps(reply, ensure_ascii=False) + "\n").encode())
+            await writer.drain()
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if "message" in locals():
+                writer.write((json.dumps({"jsonrpc": "2.0", "id": message.get("id"),
+                    "error": {"code": -32000, "message": str(exc)}}) + "\n").encode())
+                await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+            self.tasks.discard(task)
 
     @staticmethod
     async def lines(reader):
@@ -122,7 +159,12 @@ class NativeRpc:
                              "error": {"code": -32000, "message": str(exc)}})
 
     async def close(self, *, kill: bool = False) -> None:
+        if hasattr(self, "agent_server"):
+            self.agent_server.close()
+            await self.agent_server.wait_closed()
         if not hasattr(self, "process"):
+            if hasattr(self, "socket_root"):
+                self.socket_root.cleanup()
             return
         if self.process.returncode is None:
             if kill:
@@ -134,6 +176,9 @@ class NativeRpc:
             except asyncio.TimeoutError:
                 os.killpg(self.process.pid, signal.SIGTERM)
                 await self.process.wait()
-        for task in self.tasks:
+        tasks = list(self.tasks)
+        for task in tasks:
             task.cancel()
-        await asyncio.gather(self.reader, self.stderr_reader, *self.tasks, return_exceptions=True)
+        await asyncio.gather(self.reader, self.stderr_reader, *tasks, return_exceptions=True)
+        if hasattr(self, "socket_root"):
+            self.socket_root.cleanup()
