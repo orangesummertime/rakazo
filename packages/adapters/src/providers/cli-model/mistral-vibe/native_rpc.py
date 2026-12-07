@@ -161,6 +161,13 @@ class NativeRpc:
     async def close(self, *, kill: bool = False) -> None:
         if hasattr(self, "agent_server"):
             self.agent_server.close()
+        # wait_closed waits for accepted connections on Python 3.12. Release
+        # callbacks first: they may be waiting for receipts from this very run.
+        tasks = list(self.tasks)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        if hasattr(self, "agent_server"):
             await self.agent_server.wait_closed()
         if not hasattr(self, "process"):
             if hasattr(self, "socket_root"):

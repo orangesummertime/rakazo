@@ -176,8 +176,11 @@ class Session:
                 'sessionId': self.state['session'], 'input': blocks, 'asMessage': False,
             })
 
-    async def snapshot(self, *, commit: bool = True) -> tuple[str, dict, str]:
-        snapshot = await self.rpc.request('session/read', {'sessionId': self.state['session']})
+    async def history(self) -> tuple[dict, list[dict]]:
+        snapshot = await self.rpc.request('session/read', {
+            'sessionId': self.state['session'],
+            'history': {'limit': 500, 'direction': 'backward'},
+        })
         entries = snapshot['state'].get('history', [])
         cursor = snapshot['state'].get('historyBeforeCursor')
         while cursor:
@@ -187,6 +190,22 @@ class Session:
             })
             entries = page['items'] + entries
             cursor = page.get('previousCursor')
+        # Native history pages can overlap. An entry is not new model output
+        # (or a new executor receipt) merely because another page contains it.
+        return snapshot, list({entry['id']: entry for entry in entries}.values())
+
+    def recovery_receipts(self, entries: list[dict]) -> list[dict]:
+        settled = {entry['id'] for entry in entries if entry.get('type') == 'effect'
+                   and entry.get('state', {}).get('status') == 'completed'}
+        replayed = self.state.get('receiptReplays', {})
+        return [{'id': ident, 'output': call['result']}
+                for ident, call in self.state['calls'].items()
+                if call['status'] == 'result'
+                and 'effect-' + ident.removeprefix('client_tool:') not in settled
+                and replayed.get(ident) != digest(call['result'])]
+
+    async def snapshot(self, *, commit: bool = True) -> tuple[str, dict, str]:
+        snapshot, entries = await self.history()
         text = []
         thinking = []
         reasoning = self.state.setdefault('reasoning', {})
@@ -315,7 +334,18 @@ class Session:
             await self.inject(request['systemUpdate'])
             self.state['system'] = request['system']
         if recovered:
-            await self.inject(request['systemUpdate'] + request['recovery'] + blocks)
+            # session/resume already restores native history and the current
+            # system prompt. Only receipts absent from that history need replay;
+            # request.recovery contains the entire outer transcript's results.
+            _, entries = await self.history()
+            missing = self.recovery_receipts(entries)
+            recovery = ([{'type': 'text', 'text':
+                         'Actual executor receipts recovered after interruption. '
+                         'These actions already ran; use their results without repeating them.\n'
+                         + json.dumps(missing, ensure_ascii=False)}] if missing else [])
+            await self.inject(recovery + blocks)
+            self.state.setdefault('receiptReplays', {}).update(
+                {result['id']: digest(result['output']) for result in missing})
             blocks = request['continue']
         elif self.futures:
             await self.inject(blocks)

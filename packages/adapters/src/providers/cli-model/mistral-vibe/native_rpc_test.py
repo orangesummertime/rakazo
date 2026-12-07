@@ -64,3 +64,25 @@ class AgentSocketTests(unittest.IsolatedAsyncioTestCase):
                                         'name': 'rakazo_native.rz_read', 'input': {'path': 'old'}})
         self.assertEqual(self.calls, [{'callId': 'client_tool:original-id',
                                       'name': 'rakazo.read', 'input': {'path': 'old'}}])
+
+    async def test_close_releases_accepted_connection_waiting_for_executor_receipt(self):
+        waiting = asyncio.Event()
+        blocked = asyncio.Event()
+        async def execute(params):
+            waiting.set()
+            await blocked.wait()
+        self.rpc.on_tool = execute
+        self.rpc.agent_server = self.server
+        reader, writer = await asyncio.open_unix_connection(str(self.path))
+        try:
+            writer.write((json.dumps({'jsonrpc': '2.0', 'id': 'pending', 'method': 'tools/call',
+                         'params': {'callbackId': 'client_tool:one', 'name': 'rakazo.rz_read',
+                                    'input': {}}}) + '\n').encode())
+            await writer.drain()
+            await waiting.wait()
+            await asyncio.wait_for(self.rpc.close(), 1)
+            self.assertEqual(await reader.read(), b'')
+            self.assertFalse(self.rpc.tasks)
+        finally:
+            writer.close()
+            await writer.wait_closed()

@@ -9,6 +9,89 @@ from backend import Session, digest
 
 
 class RecoveryTests(unittest.IsolatedAsyncioTestCase):
+    def test_recovery_does_not_reinject_settled_native_receipts(self):
+        session = Session(self.root, 'unused', 'settled-receipts')
+        receipt = {'content': [{'type': 'text', 'text': 'ORIGINAL-' * 10000}]}
+        session.state['calls'] = {
+            'client_tool:one': {'status': 'result', 'result': receipt},
+            'client_tool:two': {'status': 'result', 'result': {'exact': 'missing'}},
+            'client_tool:waiting': {'status': 'waiting'},
+        }
+        effect = {'id': 'effect-one', 'type': 'effect', 'state': {'status': 'completed'}}
+        self.assertEqual(session.recovery_receipts([effect, effect]),
+                         [{'id': 'client_tool:two', 'output': {'exact': 'missing'}}])
+        session.state['receiptReplays'] = {'client_tool:two': digest({'exact': 'missing'})}
+        self.assertEqual(session.recovery_receipts([effect]), [])
+        self.assertEqual(session.state['calls']['client_tool:one']['result'], receipt)
+
+    def test_interrupted_native_effect_still_needs_original_executor_receipt(self):
+        session = Session(self.root, 'unused', 'interrupted-receipt')
+        receipt = {'content': [{'type': 'text', 'text': 'EXECUTED-ONCE'}], 'isError': False}
+        session.state['calls']['client_tool:one'] = {'status': 'result', 'result': receipt}
+        self.assertEqual(session.recovery_receipts([
+            {'id': 'effect-one', 'type': 'effect', 'state': {'status': 'failed'}},
+        ]), [{'id': 'client_tool:one', 'output': receipt}])
+
+    async def test_overlapping_history_pages_publish_each_entry_once(self):
+        session = Session(self.root, 'unused', 'overlapping-pages')
+        session.state['session'] = 'native-session'
+        def entry(ident, text):
+            return {'id': ident, 'type': 'message', 'role': 'assistant',
+                    'content': [{'type': 'text', 'text': text}]}
+        early, late = entry('early', 'EARLY'), entry('late', 'LATE')
+        async def request(method, params):
+            if method == 'session/read':
+                return {'state': {'history': [late], 'historyBeforeCursor': 'older',
+                                  'session': {'tokenUsage': {}}}}
+            return {'items': [early, late], 'previousCursor': None}
+        session.rpc = SimpleNamespace(request=request)
+        self.assertEqual((await session.snapshot(commit=False))[0], 'EARLYLATE')
+        self.assertEqual((await session.snapshot())[0], 'EARLYLATE')
+        self.assertEqual((await session.snapshot())[0], '')
+
+    async def test_resume_injects_only_missing_receipts_and_new_messages(self):
+        session = Session(self.root, 'unused', 'recovered-delta')
+        settled = {'content': [{'type': 'text', 'text': 'ALREADY-NATIVE-' * 10000}]}
+        missing = {'content': [{'type': 'text', 'text': 'ORIGINAL-MISSING-RECEIPT'}]}
+        session.state.update(session='native-session', seen=['old-message'], calls={
+            'client_tool:old': {'status': 'result', 'result': settled},
+            'client_tool:missing': {'status': 'waiting'},
+        })
+        injected = []
+        async def rpc_request(method, params):
+            self.assertEqual(method, 'turn/start')
+            await session.events.put({'type': 'completed', 'turn': {'id': 'NEW', 'status': 'completed'}})
+            return {'turn': {'id': 'NEW'}}
+        async def open_native(request):
+            session.rpc = SimpleNamespace(request=rpc_request)
+            session.state['system'] = request['system']
+            return True
+        async def history():
+            return {}, [{'id': 'effect-old', 'type': 'effect', 'state': {'status': 'completed'}}]
+        async def inject(blocks):
+            injected.extend(blocks)
+        async def snapshot():
+            return 'RESUMED', {}, ''
+        async def close():
+            session.rpc = None
+        session.open, session.history, session.inject = open_native, history, inject
+        session.snapshot, session.close = snapshot, close
+        block = lambda value: {'type': 'text', 'text': value}
+        await session.step(dict(stepId='next', tools=[], model='test', thinking='high',
+            contextWindow=1048576, system='CURRENT-SYSTEM',
+            results=[{'id': 'client_tool:missing', 'output': missing}],
+            messages=[{'identity': 'old-message', 'blocks': [block('OLD-ARCHIVE')]},
+                      {'identity': 'new-message', 'blocks': [block('NEW-USER-MESSAGE')]}],
+            systemUpdate=[block('DUPLICATED-SYSTEM')], recovery=[block('ALL-OLD-RECEIPTS')],
+            **{'continue': [block('Continue')]}), self.sender([]))
+        wire = json.dumps(injected)
+        self.assertIn('ORIGINAL-MISSING-RECEIPT', wire)
+        self.assertIn('NEW-USER-MESSAGE', wire)
+        for forbidden in ('ALREADY-NATIVE', 'OLD-ARCHIVE', 'DUPLICATED-SYSTEM', 'ALL-OLD-RECEIPTS'):
+            self.assertNotIn(forbidden, wire)
+        self.assertEqual(Session(self.root, 'unused', 'recovered-delta').state['calls']
+                         ['client_tool:missing']['result'], missing)
+
     async def test_retried_generation_discards_provisional_text_without_rewriting_subscriber(self):
         session = Session(self.root, 'unused', 'projection-retry')
         session.state['session'] = 'native-session'
