@@ -1044,6 +1044,17 @@ describe("executor paused transcript", () => {
       steps: [
         {
           expect(request) {
+            expect(request.tools?.map((tool) => tool.function.name)).toContain("message_user");
+          },
+          response: {
+            type: "tool",
+            id: "opening",
+            name: "message_user",
+            arguments: { message: "I will add the reminder after checking the available tool." },
+          },
+        },
+        {
+          expect(request) {
             const names = request.tools?.map((tool) => tool.function.name);
             expect(names).toEqual(expect.arrayContaining(["find_tool", "use_tool"]));
             expect(names).not.toContain("scratchpad_add");

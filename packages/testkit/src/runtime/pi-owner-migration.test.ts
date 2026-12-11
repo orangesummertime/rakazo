@@ -2,8 +2,8 @@ import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import type { AgentRunRequest } from "@rakazo/adapter-kit";
+import { builtinAgentTools, PiAgentRuntime } from "@rakazo/adapters";
 import { expect, it, vi } from "vitest";
-import { PiAgentRuntime, builtinAgentTools } from "@rakazo/adapters";
 import { startModelEmulator } from "../model-emulator.js";
 
 async function collect(input: AgentRunRequest) {
@@ -20,13 +20,23 @@ it("keeps a routine silent, then requires a real acknowledgement when its owner 
     steps: [
       {
         expect() {},
-        response: { type: "tool", name: "read_file", arguments: { path: "fixture.txt" } },
+        response: {
+          type: "tool",
+          id: "migration-tool-1",
+          name: "read_file",
+          arguments: { path: "fixture.txt" },
+        },
       },
       {
         expect(request) {
           expect(JSON.stringify(request.messages)).toContain("Owner follow-up");
         },
-        response: { type: "tool", name: "read_file", arguments: { path: "second.txt" } },
+        response: {
+          type: "tool",
+          id: "migration-tool-2",
+          name: "read_file",
+          arguments: { path: "second.txt" },
+        },
       },
       {
         expect(request) {
@@ -34,13 +44,19 @@ it("keeps a routine silent, then requires a real acknowledgement when its owner 
         },
         response: {
           type: "tool",
+          id: "migration-tool-3",
           name: "message_user",
           arguments: { message: "I will answer your question while the task continues." },
         },
       },
       {
         expect() {},
-        response: { type: "tool", name: "read_file", arguments: { path: "second.txt" } },
+        response: {
+          type: "tool",
+          id: "migration-tool-4",
+          name: "read_file",
+          arguments: { path: "second.txt" },
+        },
       },
       { expect() {}, response: { type: "text", text: "Verified." } },
     ],
@@ -64,7 +80,9 @@ it("keeps a routine silent, then requires a real acknowledgement when its owner 
       claimSteering: async () => {
         if (!readyForSteering || claimed) return [];
         claimed = true;
-        return [{ id: "question", text: "Owner follow-up", origin: "user" }];
+        return [
+          { id: "question", messageId: "owner-question", text: "Owner follow-up", origin: "user" },
+        ];
       },
     });
     model.assertComplete();
@@ -92,7 +110,12 @@ it("refreshes profile and shared rules before the next real installed-SDK reques
           expect(wire).toContain("profile-one");
           expect(wire).toContain("shared-rule-one");
         },
-        response: { type: "tool", name: "read_file", arguments: { path: "fixture.txt" } },
+        response: {
+          type: "tool",
+          id: "migration-tool-5",
+          name: "read_file",
+          arguments: { path: "fixture.txt" },
+        },
       },
       {
         expect(request) {

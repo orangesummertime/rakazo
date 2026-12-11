@@ -1,5 +1,6 @@
 import type { AgentRunRequest, AgentRuntime } from "@rakazo/adapter-kit";
 import { createRunExecutor, createWebProvider, PiAgentRuntime } from "@rakazo/adapters";
+import { fakePrisma } from "@rakazo/adapters/test-executor";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as ComputerLifecycle from "../../../adapters/src/computers/computer-lifecycle.js";
 import { parallelMcpFixture } from "../../../adapters/src/providers/web/parallel/parallel-web.test-support.js";
@@ -37,7 +38,7 @@ function executorFixture(
     trigger: "user",
     leaseFence: 0,
   };
-  const prisma = {
+  const prisma = fakePrisma({
     $queryRaw: vi.fn(async () => []),
     space: { findUnique: vi.fn(async () => null), findFirst: vi.fn(async () => null) },
     user: {
@@ -72,9 +73,17 @@ function executorFixture(
       update: vi.fn(),
       updateMany: async () => ({ count: 1 }),
     },
-    thread: { findUniqueOrThrow: async () => ({ id: "thread", groupId: null }) },
+    thread: {
+      findUniqueOrThrow: async () => ({ id: "thread", groupId: null }),
+      update: async () => ({ id: "thread", spaceId: "space", nextMessageSeq: 1, nextEventSeq: 1 }),
+      updateMany: async () => ({ count: 1 }),
+    },
     steeringMessage: { findMany: async () => [] },
-    message: { findMany: async () => [] },
+    message: {
+      findMany: async () => [],
+      create: async ({ data }: { data: object }) => ({ id: "published-message", ...data }),
+    },
+    event: { create: async () => ({ seq: 1 }) },
     task: {
       findUniqueOrThrow: async () => ({
         id: "task",
@@ -98,11 +107,14 @@ function executorFixture(
     scratchpadItem: { findMany: async () => [], count: async () => 0 },
     userActionApprovalRule: { findMany: async () => [] },
     userActionAutoReviewPreference: { findUnique: async () => ({ enabled: false }) },
-    externalEffect: { findMany: async () => [] },
+    externalEffect: {
+      findMany: async () => [],
+      create: async ({ data }: { data: object }) => ({ id: "effect", ...data }),
+      updateMany: async () => ({ count: 1 }),
+    },
     usageRecord: { createMany: async () => ({ count: 1 }) },
     modelCreditEntry: { findUnique: async () => null },
-    $transaction: async (work: (tx: unknown) => Promise<unknown>) => work(prisma),
-  };
+  });
   const finalizeRun = vi.fn(async () => ({ continuationRunId: null }));
   vi.stubEnv("WEB_PROVIDER", "parallel");
   vi.stubEnv("PARALLEL_API_KEY", "");
@@ -114,7 +126,12 @@ function executorFixture(
     sandbox: { describe: () => ({ capabilities: { graphical: false } }) },
     memory: { read: async () => ({ documents: [] }) },
     memoryProviders: { resolve: async () => null },
-    events: { append: async () => undefined, claimSteering: async () => [], finalizeRun },
+    events: {
+      append: async () => undefined,
+      notify: async () => undefined,
+      claimSteering: async () => [],
+      finalizeRun,
+    },
     jobs: { enqueue: async () => undefined },
     secrets: [],
   } as unknown as Parameters<typeof createRunExecutor>[0]);
@@ -184,8 +201,24 @@ describe("Parallel through the ordinary bot caller", () => {
       const model = await startModelEmulator({
         steps: [
           {
+            expect(request) {
+              expect(request.tools?.some((tool) => tool.function.name === "message_user")).toBe(
+                true,
+              );
+            },
+            response: {
+              type: "tool",
+              id: "opening",
+              name: "message_user",
+              arguments: { message: "I will research the question and check its source." },
+            },
+          },
+          {
             expect: (request) => {
               expect(request.tools?.some((tool) => tool.function.name === "web_search")).toBe(true);
+              expect(
+                JSON.stringify(request.messages.findLast((message) => message.role === "tool")),
+              ).toContain('\\"posted\\":true');
             },
             response: {
               type: "tool",
@@ -249,10 +282,10 @@ describe("Parallel through the ordinary bot caller", () => {
         expect(Buffer.byteLength(JSON.stringify(result))).toBeGreaterThan(1_000_000);
         const fixture = executorFixture(runtime, [], result);
         await fixture.execute();
+        model.assertComplete();
         expect(fixture.finalizeRun).toHaveBeenCalledWith(
           expect.objectContaining({ outcome: "completed" }),
         );
-        model.assertComplete();
         expect(fixture.peer.calls.map((call) => call.name)).toEqual(["web_search", "web_fetch"]);
         expect(
           fixture.peer.requests.every(

@@ -4,7 +4,7 @@ export { ACK_FIRST_INSTRUCTION } from "./acknowledgement-first.prompt.js";
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 
-export const ACK_FIRST_MARKER = "[rakazo:acknowledge-before-action]";
+const ACK_FIRST_MARKER = "[rakazo:acknowledge-before-action]";
 export type AcknowledgementState = { version: 1; pending: boolean };
 
 export function acknowledgementFirst(

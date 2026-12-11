@@ -1,6 +1,6 @@
 # Rakazo — production-custom flavor
 
-This fork merges our Rakazo Mod into **main**, retaining upstream features and updates. The initial production-tested Mod was based on upstream **v0.14.0**; main additionally incorporates the fork's newer upstream changes. `production-custom` follows the reviewed Mod branch, and version tags retain individual snapshots.
+This fork merges our Rakazo Mod into **main**, retaining upstream features and updates. This branch integrates upstream **v0.25.0** while retaining the Mod; the initial production-tested Mod was based on **v0.14.0**. `production-custom` follows the reviewed Mod branch, and version tags retain individual snapshots.
 
 ## What's different
 

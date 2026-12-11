@@ -11,7 +11,8 @@ import { createProvider, lazyStream } from "@earendil-works/pi-ai";
 import { MISTRAL_VIBE_MODEL_ID, MISTRAL_VIBE_PROVIDER_ID } from "./provider-id.js";
 
 export { MISTRAL_VIBE_PROVIDER_ID } from "./provider-id.js";
-export interface NativeVibeConnection {
+
+interface NativeVibeConnection {
   modelId: string;
   baseUrl: string;
 }
@@ -40,7 +41,7 @@ export function nativeVibeModel(connection: NativeVibeConnection): Model<Api> {
   };
 }
 
-export function nativeVibeProvider(connection: NativeVibeConnection): Provider {
+function nativeVibeProvider(connection: NativeVibeConnection): Provider {
   const stream = (model: Model<Api>, context: TranscriptContext, options?: SimpleStreamOptions) =>
     lazyStream(model, async () => {
       const { streamNativeVibe } = await import("./stream.js");

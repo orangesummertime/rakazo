@@ -2,9 +2,9 @@
 
 ## Our Mod / 我们的定制版
 
-本仓库的 `main` 是我们持续维护的 Mod：官方 Vibe CLI 接入、任务理解防刷屏、长任务中途回复、浏览器扩展持久化，以及工具回执和断点恢复。验证通过的新功能会直接合入这里。
+本仓库的 `main` 是我们持续维护的 Mod：官方 Vibe CLI 接入、任务理解防刷屏、长任务中途回复、浏览器扩展持久化，以及工具回执和断点恢复。当前合入上游 **v0.25.0**，验证通过的新功能会直接合入这里。
 
-This fork keeps Rakazo's upstream features and adds our production-tested Mod:
+This fork integrates upstream **v0.25.0**, keeps Rakazo's upstream features and adds our production-tested Mod:
 
 - **Official Mistral Vibe CLI:** a native CLI provider while Rakazo retains its complete tool executor, approvals, history and recovery workflow.
 - **One opening per task:** acknowledgement follows actual message delivery, preventing repeated “task understanding” messages on tool continuations.

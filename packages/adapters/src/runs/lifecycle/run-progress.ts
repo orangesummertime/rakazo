@@ -6,7 +6,6 @@ import {
   createStreamingRedactor,
   endsSentence,
   isBackgroundRunTrigger,
-  isConversationalRun,
   noteLastToolStep,
   redactSecrets,
   redactSecretsAfter,
@@ -18,11 +17,7 @@ import { USER_COMPUTER_SCREEN_TOOLS } from "../../computers/host/user-computer-t
 import { IMAGE_RETURNING_COMPUTER_TOOLS } from "../../models/model-vision.js";
 import type { ReplyState, RunContext } from "../assembly/run-context.js";
 import { publishMessage } from "../assembly/run-messages.js";
-import {
-  messageBlocksText,
-  runAllowsSilentEmpty,
-  runPromotesMidTurnNarration,
-} from "../assembly/run-replies.prompt.js";
+import { messageBlocksText, runPromotesMidTurnNarration } from "../assembly/run-replies.prompt.js";
 import {
   couldBecomeNoResponse,
   isExactNoResponse,
@@ -34,7 +29,6 @@ import {
   clampUserProgressMessage,
   extractNarrationText,
   isUserProgressClientNonce,
-  midTurnProgressBudgetAllows,
   narrationStatusLine,
   userProgressClientNonce,
 } from "./user-progress.js";
@@ -98,27 +92,6 @@ export function recordExplicitNoResponse(reply: ReplyState, text: string) {
   reply.explicitNoResponse ||= isExactNoResponse(text) || /\bNO_RESPONSE\b/.test(text);
 }
 
-/** Durable interim messages only on genuinely long turns, capped per run. */
-export function canPublishDurableProgress(reply: ReplyState) {
-  return (
-    reply.steeringReplyPending ||
-    midTurnProgressBudgetAllows(progressSinceBudgetStart(reply), Date.now() - reply.turnStartedAtMs)
-  );
-}
-
-/**
- * A scheduled or delivered run has nobody watching its working line, so an update meant for the
- * person is posted at once, within the run's cap.
- */
-export function canPostUnwatchedUpdate(ctx: RunContext) {
-  const { trigger } = ctx.run;
-  return (
-    runAllowsSilentEmpty(trigger) &&
-    !isConversationalRun(trigger) &&
-    midTurnProgressBudgetAllows(progressSinceBudgetStart(ctx.state.reply), Infinity)
-  );
-}
-
 const BROWSER_AND_DESKTOP_TOOLS = new Set([
   ...IMAGE_RETURNING_COMPUTER_TOOLS,
   ...PAGE_BROWSER_TOOL_NAMES,
@@ -127,24 +100,6 @@ const BROWSER_AND_DESKTOP_TOOLS = new Set([
 
 export function noteComputerTaskStep(reply: ReplyState, toolName: string) {
   if (BROWSER_AND_DESKTOP_TOOLS.has(toolName)) reply.computerTaskStarted = true;
-}
-
-/**
- * Browser and desktop tasks often take minutes, so the run's first interim message may tell
- * the person so at once. Runs nobody is waiting on keep the fresh-turn rule.
- */
-export function canPostLongTaskHeadsUp(ctx: RunContext) {
-  const { reply } = ctx.state;
-  return (
-    reply.computerTaskStarted &&
-    reply.midTurnProgressCount === 0 &&
-    isConversationalRun(ctx.run.trigger) &&
-    !runAllowsSilentEmpty(ctx.run.trigger)
-  );
-}
-
-function progressSinceBudgetStart(reply: ReplyState) {
-  return reply.midTurnProgressCount - reply.progressBudgetStart;
 }
 
 /** The next interim message's nonce; it uses up the allowance for answering the person. */

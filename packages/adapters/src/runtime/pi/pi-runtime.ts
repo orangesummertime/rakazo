@@ -148,6 +148,8 @@ const MAX_SILENT_TOOL_CONTINUATIONS = 3;
 export { MISSING_TOOL_FINAL_RESPONSE_ERROR } from "@rakazo/core";
 
 export interface PiAgentRuntimeOptions {
+  /** Shared instruction source; injected by deterministic runtime tests. */
+  loadGlobalRules?: typeof loadGlobalRules;
   /** Directory where Pi JSONL sessions are written. Omit to disable recording. */
   sessionRoot?: string;
   /** Explicit transport for tests and synthetic wire diagnostics. */
@@ -164,6 +166,7 @@ export interface PiAgentRuntimeOptions {
 }
 
 export class PiAgentRuntime implements AgentRuntime {
+  private readonly loadGlobalRules: typeof loadGlobalRules;
   private readonly sessionRecorder?: PiSessionRecorder;
   private readonly modelFetch?: typeof globalThis.fetch;
   private readonly modelCallObserver?: ModelCallObserver;
@@ -172,6 +175,7 @@ export class PiAgentRuntime implements AgentRuntime {
   constructor(options: PiAgentRuntimeOptions = {}) {
     // A mistyped cap fails when the worker or API starts, not on the first tool call.
     maxToolCallsPerTurn();
+    this.loadGlobalRules = options.loadGlobalRules ?? loadGlobalRules;
     this.modelFetch = options.modelFetch;
     this.modelCallObserver = options.modelCallObserver;
     this.onContextDecision = options.onContextDecision;
@@ -522,8 +526,7 @@ export class PiAgentRuntime implements AgentRuntime {
             imageTokens: estimatePiImageTokens,
             toolResultRecoveryNotice: host.toolResultRecovery?.notice,
           });
-        // Metadata grows at the tail, never by rewriting a prefix bound to signed thinking.
-        let lastRuntimeEvidence = runtimeEvidencePrompt(history);
+        let lastRequestInstructions = systemPrompt;
         let sentContext: { context: Context; sourceLength: number } | undefined;
         const prepareContext = (
           ctx: Context,
@@ -911,20 +914,21 @@ export class PiAgentRuntime implements AgentRuntime {
           prepareRequest: async (turn) => {
             if (request.refreshInstructions) systemPrompt = await request.refreshInstructions();
             acknowledgement.refresh(systemPrompt);
-            const globalRules = await loadGlobalRules();
+            const globalRules = await this.loadGlobalRules();
             const openingInstruction = acknowledgement.instruction();
+            const requestInstructions =
+              systemPrompt + globalRules + (openingInstruction ? `\n\n${openingInstruction}` : "");
             const requestSystemPrompt =
-              systemPrompt +
-              RUNTIME_EVIDENCE_GUIDANCE +
-              globalRules +
-              (openingInstruction ? `\n\n${openingInstruction}` : "");
-            const first = turn.context.messages[0];
-            if (first?.role === "system" && first.content !== requestSystemPrompt) {
-              // A real profile/rule edit changes the prefix. Retain the conversation,
-              // but do not replay signatures made against the previous instructions.
+              requestInstructions +
+              (runtimeEvidencePrompt(turn.context.messages) || RUNTIME_EVIDENCE_GUIDANCE);
+            if (lastRequestInstructions !== requestInstructions) {
+              // Only a real profile/rule edit invalidates the conversation's instructions.
+              // The derived ledger is not an edit to the owner's rules; provider signature
+              // recovery still discards thinking if the provider rejects an earlier block.
               turn.context.messages = withoutThinkingFrom(turn.context.messages, 0);
               agent.state.messages = withoutThinkingFrom(agent.state.messages, 0);
             }
+            lastRequestInstructions = requestInstructions;
             const currentFirst = turn.context.messages[0];
             if (currentFirst?.role === "system") currentFirst.content = requestSystemPrompt;
             else
@@ -935,17 +939,8 @@ export class PiAgentRuntime implements AgentRuntime {
               });
             const stateFirst = agent.state.messages[0];
             if (stateFirst?.role === "system") stateFirst.content = requestSystemPrompt;
-            const evidence = runtimeEvidencePrompt(turn.context.messages);
-            if (evidence && evidence !== lastRuntimeEvidence) {
-              const metadata = {
-                role: "user" as const,
-                content: [{ type: "text" as const, text: evidence }],
-                timestamp: Date.now(),
-              };
-              turn.context.messages.push(metadata);
-              if (!agent.state.messages.includes(metadata)) agent.state.messages.push(metadata);
-              lastRuntimeEvidence = evidence;
-            }
+            // Runtime evidence belongs to instructions, not a fabricated new user turn
+            // or changed tool result. Resumed answers retain their original trailing role.
             return { context: turn.context };
           },
           prepareNextTurnWithContext: async (turn, turnSignal) => {

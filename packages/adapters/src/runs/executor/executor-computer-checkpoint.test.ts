@@ -56,6 +56,7 @@ const fake = vi.hoisted(() => ({
 const startComputer = vi.hoisted(() => vi.fn());
 vi.mock("@earendil-works/pi-ai/providers/all", () => ({
   builtinModels: () => ({
+    setProvider: () => undefined,
     getProviders: () => [],
     getModel: (provider: string, id: string) => ({
       provider,
@@ -71,13 +72,6 @@ vi.mock("@earendil-works/pi-ai/providers/all", () => ({
     }),
     streamSimple: (...args: unknown[]) => fake.stream(...args),
   }),
-}));
-// This fixture substitutes the model registry with its own OpenRouter stream.
-// Catalog registration is covered by the native provider's dedicated conformance tests.
-vi.mock("../../providers/cli-model/mistral-vibe/provider.js", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../providers/cli-model/mistral-vibe/provider.js")>()),
-  registerNativeVibeCatalog: (models: unknown) => models,
-  registerNativeVibeProvider: (models: unknown) => models,
 }));
 vi.mock("../../runtime/pi/models/pi-local-provider.js", () => ({
   registerLocalProvider: (models: unknown) => models,
@@ -882,6 +876,17 @@ it("resumes at the call whose computer was busy instead of messaging the other b
   // Asked for the turn again, a model words the message differently, which is a new effect.
   fake.stream.mockImplementation(
     (target: Model<"openai-completions">, context: { messages: Message[] }) => {
+      if (!fake.acknowledged) {
+        fake.acknowledged = true;
+        return respond(target, [
+          {
+            type: "toolCall",
+            id: "opening",
+            name: "message_user",
+            arguments: { message: "I will ask for the draft review, then inspect the computer." },
+          },
+        ]);
+      }
       const answered = new Set(
         context.messages.flatMap((message) =>
           message.role === "toolResult" ? [message.toolName] : [],
