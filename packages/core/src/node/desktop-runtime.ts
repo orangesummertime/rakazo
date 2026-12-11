@@ -171,13 +171,11 @@ function browserRunningFunction(profile: string, pidFile: string) {
     '  for pid in "$tracked" "${lock##*-}"; do',
     '    if browser_matches "$pid"; then return 0; fi',
     "  done",
-    "  if [ -d /proc ]; then",
-    "    for proc_dir in /proc/[0-9]*; do",
-    // biome-ignore lint/suspicious/noTemplateCurlyInString: shell parameter expansion
-    '      pid="${proc_dir#/proc/}"',
-    '      if browser_matches "$pid"; then return 0; fi',
-    "    done",
-    "  fi",
+    // Shortlist candidates once, then retain the exact profile/renderer checks above.
+    // Forking readlink/tr/grep for every host process makes ordinary teardown stall.
+    "  for pid in $(pgrep -f -- '--user-data-dir=' || true); do",
+    '    if browser_matches "$pid"; then return 0; fi',
+    "  done",
     "  return 1",
     "}",
   ];

@@ -5776,11 +5776,13 @@ describe("claimSteering", () => {
   });
 
   it.each(["routine"])(
-    "leaves pending user messages alone while a %s turn is running",
+    "accepts the owner’s pending private questions while a %s turn is running",
     async (trigger) => {
       const tx = {
         $queryRaw: vi.fn(),
-        run: { findFirst: vi.fn().mockResolvedValue({ id: "run-routine", trigger }) },
+        run: {
+          findFirst: vi.fn().mockResolvedValue({ id: "run-routine", trigger, userId: "owner-1" }),
+        },
         steeringMessage: {
           findMany: vi.fn().mockResolvedValue([]),
           updateMany: vi.fn(),
@@ -5800,10 +5802,13 @@ describe("claimSteering", () => {
           seenIds: [],
         }),
       ).resolves.toEqual([]);
-      // Only steering addressed to this run; unassigned (pending) rows wait for the continuation.
+      // Owner questions remain responsive while the original automated task continues.
       expect(tx.steeringMessage.findMany).toHaveBeenCalledWith(
         expect.objectContaining({
-          where: expect.objectContaining({ OR: [{ runId: "run-routine" }] }),
+          where: expect.objectContaining({
+            userId: "owner-1",
+            OR: [{ runId: null, originTrigger: null }, { runId: "run-routine" }],
+          }),
         }),
       );
     },

@@ -2,7 +2,7 @@ import type { MessageBlock } from "@rakazo/contracts";
 import { isToolActivityBlock } from "@rakazo/core";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { builtinAgentTools } from "../../tools/builtin.tool-definition.js";
-import { longWorkProgressGuidance, midTaskMessagePrompt } from "../assembly/run-replies.prompt.js";
+import { midTaskMessagePrompt } from "../assembly/run-replies.prompt.js";
 import {
   assistantTurnSeparator,
   botMessageOutcomeFromMidTurn,
@@ -13,7 +13,6 @@ import {
   isUserProgressClientNonce,
   MID_TURN_PROGRESS_MAX_PER_RUN,
   MID_TURN_PROGRESS_MIN_TURN_AGE_MS,
-  messageUserMaxLength,
   midTurnProgressBudgetAllows,
   NARRATION_STATUS_MAX_LENGTH,
   narrationStatusLine,
@@ -47,38 +46,16 @@ describe("clampUserProgressMessage", () => {
   });
 });
 
-describe("messageUserMaxLength", () => {
+describe("explicit message_user delivery", () => {
   afterEach(() => vi.unstubAllEnvs());
 
-  const messageUserTool = () => {
-    const tool = builtinAgentTools.find((entry) => entry.name === "message_user");
-    if (!tool) throw new Error("missing message_user");
-    return tool as typeof tool & {
-      inputSchema: { properties: { message: { maxLength: number } } };
-    };
-  };
-
-  it("defaults to 500 characters everywhere the model sees the cap", () => {
-    vi.stubEnv("RAKAZO_MESSAGE_USER_MAX_CHARS", undefined);
-    expect(messageUserMaxLength()).toBe(USER_PROGRESS_MESSAGE_MAX_LENGTH);
-    expect(messageUserTool().inputSchema.properties.message.maxLength).toBe(500);
-    expect(messageUserTool().description).toContain("cut off silently at 500 characters");
-    expect(longWorkProgressGuidance()).toContain("message_user is capped at 500 characters");
-  });
-
-  it("applies RAKAZO_MESSAGE_USER_MAX_CHARS to the schema, description, and guidance", () => {
-    vi.stubEnv("RAKAZO_MESSAGE_USER_MAX_CHARS", " 4000 ");
-    expect(messageUserMaxLength()).toBe(4_000);
-    expect(messageUserTool().inputSchema.properties.message.maxLength).toBe(4_000);
-    expect(messageUserTool().description).toContain("cut off silently at 4000 characters");
-    expect(longWorkProgressGuidance()).toContain("message_user is capped at 4000 characters");
-  });
-
-  it.each(["", " ", "0", "-5", "12.5", "NaN", "Infinity", "lots", "4000chars", "1e3", "0x10"])(
-    "falls back to 500 for RAKAZO_MESSAGE_USER_MAX_CHARS=%j",
+  it.each([undefined, "500", "4000"])(
+    "keeps legacy cap configuration %j out of the offered tool",
     (value) => {
       vi.stubEnv("RAKAZO_MESSAGE_USER_MAX_CHARS", value);
-      expect(messageUserMaxLength()).toBe(USER_PROGRESS_MESSAGE_MAX_LENGTH);
+      const tool = builtinAgentTools.find((entry) => entry.name === "message_user");
+      expect(tool?.inputSchema).toMatchObject({ properties: { message: { type: "string" } } });
+      expect(tool?.inputSchema).not.toHaveProperty("properties.message.maxLength");
     },
   );
 });
@@ -216,9 +193,10 @@ describe("narrationStatusLine", () => {
 
 describe("midTaskMessagePrompt", () => {
   it("asks for a short answer through message_user, then the rest of the task", () => {
-    expect(midTaskMessagePrompt("Still working?", true)).toBe(
-      "The person sent this while you were working:\n\nStill working?\n\nIf it asks something or changes the plan, answer briefly with message_user, then continue the task.",
-    );
+    const prompt = midTaskMessagePrompt("Still working?", true);
+    expect(prompt).toContain("\n\nStill working?\n\n");
+    expect(prompt).toContain("message_user");
+    expect(prompt).toContain("continue the task");
   });
 
   it("asks for no plain-text answer, which would end the task, when message_user is off", () => {

@@ -48,7 +48,6 @@ COMPUTER_MAX_ACTIVE_MS=7200000 # 按运行时长计费的提供商的运行上�
 COMPUTER_MAX_ACTIVE_UNBILLED_MS=0 # 不按运行时长计费的提供商（Docker、Kubernetes、Incus）的运行上限；最小 60000；默认 0 表示禁用；需开启 SANDBOX_IDLE_MS
 SANDBOX_COMMAND_TIMEOUT_MS=300000 # 5 分钟后停止 shell 命令；超过 3600000（1 小时）的值按 3600000 处理
 MAX_TOOL_CALLS_PER_TURN=  # 可选的 Pi 单轮工具调用熔断值；未设置或为 0 表示不限；非整数值会导致启动失败
-RAKAZO_MESSAGE_USER_MAX_CHARS=500 # message_user 的长度上限；旁白仍为 500
 RAKAZO_BOT_MEMORY_MAX_KB=4 # 机器人可在 MEMORY.md 中保存的上限；每个回合最多携带 32 KB 记忆，或当该值更大时为其 4 倍
 E2B_API_KEY=              # SANDBOX_PROVIDER=e2b 时使用
 NOVITA_API_KEY=           # SANDBOX_PROVIDER=novita 时使用；需先构建其模板

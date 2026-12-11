@@ -1659,7 +1659,8 @@ class NewTabTest(unittest.TestCase):
             return {**result, "url": f"https://portal.example.test/{chromium.ids[0]}",
                     **({"note": note} if note and first else {})}
 
-        with patch.dict(os.environ, {"RAKAZO_CDP_PORT": "9222"}), \
+        with patch.object(helper, "STARTED", time.monotonic()), \
+                patch.dict(os.environ, {"RAKAZO_CDP_PORT": "9222"}), \
                 patch.object(helper, "wait_for_cdp", return_value={"webSocketDebuggerUrl": "ws://b/1"}), \
                 patch.object(helper, "page_tabs", chromium.list), \
                 patch.object(helper.urllib.request, "urlopen", chromium.urlopen), \

@@ -17,7 +17,6 @@ import {
   SUGGEST_TEAM_LEARNING_CONTENT_DESCRIPTION,
   SUGGEST_TEAM_LEARNING_DESCRIPTION,
 } from "../memory/memory-suggestions.prompt.js";
-import { messageUserMaxLength } from "../runs/lifecycle/user-progress.js";
 import { allowPrivateHttpSecretOrigins } from "../secrets/bot-secrets.js";
 
 const memoryEntryUntil = z
@@ -167,22 +166,14 @@ export const conversationTools: ConnectorTool[] = [
   },
   {
     name: "message_user",
-    // Read lazily: the cap comes from process.env, which may be filled after import.
-    get description() {
-      return `Send a short message to the user in this chat now. Does not end your turn. Never send tool logs, thinking, or a play-by-play of your calls. HARD LIMIT: cut off silently at ${messageUserMaxLength()} characters, so never put a report or any long-form content here \u2014 it will arrive mangled and the user will never see the rest.`;
-    },
-    get inputSchema() {
-      return {
-        type: "object",
-        properties: {
-          message: {
-            type: "string",
-            maxLength: messageUserMaxLength(),
-            description: "Short message the user sees \u2014 longer text is silently truncated.",
-          },
-        },
-        required: ["message"],
-      };
+    description:
+      "Send a complete message to the user in this chat now without ending your turn. Use it for progress, answers and requested deliverables while work continues. Keep private reasoning and raw tool logs out of the message.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        message: { type: "string", minLength: 1, description: "Complete message the user sees." },
+      },
+      required: ["message"],
     },
   },
   {

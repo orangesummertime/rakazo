@@ -918,9 +918,20 @@ export class PiAgentRuntime implements AgentRuntime {
             const openingInstruction = acknowledgement.instruction();
             const requestInstructions =
               systemPrompt + globalRules + (openingInstruction ? `\n\n${openingInstruction}` : "");
+            // Decorate the current tool batch, not another growing copy of the whole
+            // transcript. All original observations remain in the conversation/checkpoint.
+            const evidenceStart = turn.context.messages.findLastIndex(
+              (message) =>
+                message.role === "assistant" &&
+                message.content.some((part) => part.type === "toolCall"),
+            );
+            const evidenceMessages =
+              evidenceStart < 0
+                ? turn.context.messages
+                : turn.context.messages.slice(evidenceStart);
             const requestSystemPrompt =
               requestInstructions +
-              (runtimeEvidencePrompt(turn.context.messages) || RUNTIME_EVIDENCE_GUIDANCE);
+              (runtimeEvidencePrompt(evidenceMessages) || RUNTIME_EVIDENCE_GUIDANCE);
             if (lastRequestInstructions !== requestInstructions) {
               // Only a real profile/rule edit invalidates the conversation's instructions.
               // The derived ledger is not an edit to the owner's rules; provider signature

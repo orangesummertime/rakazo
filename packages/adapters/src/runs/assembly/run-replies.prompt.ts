@@ -4,10 +4,9 @@ import {
   isBackgroundRunTrigger,
   isConversationalRun,
 } from "@rakazo/core";
-import { messageUserMaxLength } from "../lifecycle/user-progress.js";
 import { NO_RESPONSE } from "./silent-reply.js";
 
-export function longWorkProgressGuidance(_maxLength = messageUserMaxLength()): string {
+export function longWorkProgressGuidance(): string {
   return "Keep the person informed during long work with genuine progress and prompt answers to their follow-up questions. Public reply text is committed as a complete chat message at the end of each assistant reply, even while background tools continue. Use message_user for an immediate update during tools; conversational replies are delivered in full rather than silently truncated or suppressed after a few messages. Keep reasoning private. Give complete answers in public text, not in thinking, and let later answers start separately. Do not keep a reply artificially open while waiting on background work.";
 }
 
