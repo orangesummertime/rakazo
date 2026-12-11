@@ -14,13 +14,11 @@ const heavySpecs = ["page-browser", "pages"];
 const nightlySpecs = [
   "activity-list",
   "agent-connection-approval",
-  "app-connect-card",
   "app-marks",
   "artifacts-tab",
   "avatar-indicator-bounds",
   "avatar-motion",
   "avatar-studio",
-  "board",
   "bot-organization",
   "chart-export",
   "chart-links",
@@ -67,11 +65,14 @@ const nightlySpecs = [
   "ui-locale",
 ];
 // GitHub Actions shards the suite; each shard writes a blob that the merge job turns into one report.
+const blobOptions = process.env.E2E_SHARD_NAME
+  ? { outputDir: "../../blob-report", fileName: `report-${process.env.E2E_SHARD_NAME}.zip` }
+  : { outputDir: "../../blob-report" };
 const reporters = [
   ...(process.env.CI ? ([["github"]] as const) : []),
   ["list"] as const,
   process.env.GITHUB_ACTIONS
-    ? (["blob", { outputDir: "../../blob-report" }] as const)
+    ? (["blob", blobOptions] as const)
     : (["html", { open: "never", outputFolder: "../../playwright-report" }] as const),
 ];
 

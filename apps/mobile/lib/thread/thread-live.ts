@@ -9,6 +9,7 @@ import {
   reconnectDelayMs,
   reduceThreadSnapshot,
   rememberTerminalRun,
+  requestDeadline,
   retryDelayMs,
 } from "@rakazo/core";
 import { bestEffort } from "@rakazo/logging/best-effort";
@@ -39,6 +40,7 @@ const FEEDBACK_HEAD_BUDGET_MS = 250;
  */
 export function useThreadLiveSubscription({
   botId,
+  chatThreadId,
   groupId,
   foreground,
   focused = false,
@@ -62,6 +64,8 @@ export function useThreadLiveSubscription({
   markReadIfVisible,
 }: {
   botId?: string;
+  /** The bot's chat for this person: a new one, after a switch to or from private chats, starts over. */
+  chatThreadId?: string;
   groupId?: string;
   foreground: boolean;
   focused?: boolean;
@@ -99,7 +103,7 @@ export function useThreadLiveSubscription({
     liveCursor.current = null;
     liveProjectionFloor.current = -1;
     completedRuns.current.clear();
-  }, [botId, groupId, sessionEpoch]);
+  }, [botId, chatThreadId, groupId, sessionEpoch]);
 
   useEffect(() => {
     feedbackBoundary.current = null;
@@ -125,10 +129,13 @@ export function useThreadLiveSubscription({
       let firstAttempt = true;
       while (current() && getHapticsEnabled()) {
         let failure: unknown;
+        // The feedback budget is a local cancellation, independent of server reachability.
+        const deadline = firstAttempt
+          ? requestDeadline(FEEDBACK_HEAD_BUDGET_MS, "Feedback baseline timed out", abort.signal)
+          : undefined;
         try {
           const head = await rpc("threads/head", groupId ? { groupId } : { botId: botId! }, {
-            signal: abort.signal,
-            ...(firstAttempt ? { timeoutMs: FEEDBACK_HEAD_BUDGET_MS } : {}),
+            signal: deadline?.signal ?? abort.signal,
           });
           if (!current()) return;
           boundary.cursor = head.cursor;
@@ -141,6 +148,7 @@ export function useThreadLiveSubscription({
           failure = error;
           boundary.pending.clear();
         } finally {
+          deadline?.dispose();
           if (firstAttempt) settleFirst(boundary.cursor);
           firstAttempt = false;
         }
@@ -157,7 +165,7 @@ export function useThreadLiveSubscription({
       boundary.pending.clear();
       if (feedbackBoundary.current === boundary) feedbackBoundary.current = null;
     };
-  }, [botId, groupId, foreground, focused, readOnly, sessionEpoch]);
+  }, [botId, chatThreadId, groupId, foreground, focused, readOnly, sessionEpoch]);
 
   useEffect(() => {
     // Resume the same chat from its applied cursor so pinned and expanded windows catch up.
@@ -178,6 +186,7 @@ export function useThreadLiveSubscription({
       }
     });
     liveSubscribed.current = false;
+    let progressFrame: number | null = null;
     showSavedThread(abort.signal);
     void (async () => {
       // Pending search jumps load the around-page separately; avoid replacing it with latest.
@@ -259,7 +268,26 @@ export function useThreadLiveSubscription({
                 }
                 const previous = snapRef.current;
                 const reduced = reduceThreadSnapshot(previous, event);
-                if (reduced !== previous) commitSnap(reduced);
+                if (reduced !== previous) {
+                  if (
+                    event.type === "thread.progress" &&
+                    typeof requestAnimationFrame === "function"
+                  ) {
+                    snapRef.current = reduced;
+                    if (progressFrame === null) {
+                      progressFrame = requestAnimationFrame(() => {
+                        progressFrame = null;
+                        if (snapRef.current) commitSnap(snapRef.current);
+                      });
+                    }
+                  } else {
+                    if (progressFrame !== null && typeof cancelAnimationFrame === "function") {
+                      cancelAnimationFrame(progressFrame);
+                      progressFrame = null;
+                    }
+                    commitSnap(reduced);
+                  }
+                }
               }
               if (event.type === "bot.updated") {
                 void refreshMentionBots();
@@ -315,11 +343,17 @@ export function useThreadLiveSubscription({
       }
     })();
     return () => {
+      if (progressFrame !== null && typeof cancelAnimationFrame === "function") {
+        cancelAnimationFrame(progressFrame);
+        progressFrame = null;
+        if (snapRef.current) commitSnap(snapRef.current);
+      }
       snapshotRefresh.dispose();
       abort.abort();
     };
   }, [
     botId,
+    chatThreadId,
     groupId,
     foreground,
     readOnly,

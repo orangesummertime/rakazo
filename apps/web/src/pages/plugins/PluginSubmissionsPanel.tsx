@@ -13,6 +13,7 @@ import {
   DialogHeader,
   DialogTitle,
   Disclosure,
+  SectionHeading,
   Spinner,
   Tabs,
   TabsList,
@@ -119,13 +120,33 @@ export function PluginSubmissionsPanel() {
                   site={submission.website}
                 />
                 <div className="min-w-0 flex-1 space-y-0.5 text-body-sm">
-                  <h3 className="truncate text-body-lg font-medium text-foreground">
+                  <SectionHeading variant="title" className="truncate">
                     {submission.name}
-                  </h3>
+                  </SectionHeading>
                   {submission.source ? <ExternalLink href={submission.source} /> : null}
                   {submission.claim ? (
                     <ExternalLink href={integrationPageUrl(submission.claim)} />
                   ) : null}
+                  {submission.relatedClaim ? (
+                    <div>
+                      <ExternalLink href={integrationPageUrl(submission.relatedClaim.slug)} />
+                      <span className="block text-muted-foreground">
+                        {
+                          {
+                            unconfirmed: t`Page claim awaiting email confirmation`,
+                            pending: t`Page claim awaiting review`,
+                            approved: t`Page claim approved`,
+                            rejected: t`Page claim rejected`,
+                          }[submission.relatedClaim.status]
+                        }
+                      </span>
+                    </div>
+                  ) : null}
+                  {submission.relatedPlugins?.map((source) => (
+                    <div key={source}>
+                      <ExternalLink href={source} />
+                    </div>
+                  ))}
                   {submission.website ? (
                     <div>
                       <ExternalLink href={submission.website} />
@@ -149,7 +170,7 @@ export function PluginSubmissionsPanel() {
                         setRejecting(submission);
                       }}
                     >
-                      <Trans>Reject</Trans>
+                      {submission.claim ? <Trans>Reject claim</Trans> : <Trans>Reject</Trans>}
                     </Button>
                     <Button
                       size="sm"
@@ -158,6 +179,8 @@ export function PluginSubmissionsPanel() {
                     >
                       {review.pending && review.input?.id === submission.id ? (
                         <Trans>Approving…</Trans>
+                      ) : submission.claim ? (
+                        <Trans>Approve claim</Trans>
                       ) : (
                         <Trans>Approve</Trans>
                       )}
@@ -172,7 +195,7 @@ export function PluginSubmissionsPanel() {
               ) : null}
               {submission.testing ? (
                 <Disclosure
-                  summary={<Trans>Testing</Trans>}
+                  summary={<Trans>Reviewer notes</Trans>}
                   summaryClassName="text-body-sm text-muted-foreground"
                 >
                   <p

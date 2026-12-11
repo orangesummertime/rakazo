@@ -26,10 +26,19 @@ import {
   settleRevokedHostedSignIn,
 } from "@rakazo/adapters";
 import type { Actor } from "@rakazo/contracts";
-import { ClientError, connectionLabelFrom, matchFeaturedConnectorId } from "@rakazo/core";
+import { spaceToolKey } from "@rakazo/contracts";
+import {
+  ClientError,
+  connectionLabelFrom,
+  isAbortError,
+  isTimeoutError,
+  matchFeaturedConnectorId,
+} from "@rakazo/core";
 import { normalizedHttpUrl } from "@rakazo/core/egress";
 import type { Prisma } from "@rakazo/db";
 import {
+  allowConnectedTool,
+  assertToolAllowed,
   IsolationError,
   lockOrganizationSpaces,
   ProviderTransactionBusyError,
@@ -49,8 +58,7 @@ import { recordToolConnected } from "./tool-connect-analytics.js";
 
 function isAmbiguousRemoteRevokeFailure(error: unknown): boolean {
   if (!error || typeof error !== "object") return false;
-  const name = "name" in error && typeof error.name === "string" ? error.name : "";
-  if (name === "TimeoutError" || name === "AbortError") return true;
+  if (isTimeoutError(error) || isAbortError(error)) return true;
   const message = error instanceof Error ? error.message : String(error);
   return /timeout|timed out|aborted|network|ECONNRESET|ECONNREFUSED|fetch failed/i.test(message);
 }
@@ -214,6 +222,8 @@ export async function beginConnection(
   organizationId?: string,
   reconnecting?: ReconnectingConnection,
 ) {
+  // Every connect and reconnect, a member's own or an organization's, starts here.
+  await assertToolAllowed(deps.prisma, context.actor, [spaceToolKey("app", request.provider)]);
   const owner = connectionFlowOwner(context.actor, organizationId);
   const owned = connectionOwnerWhere(owner);
   const input = {
@@ -295,6 +305,12 @@ export async function beginConnection(
             );
           }
         }
+        // A revoked hosted link may still be live. Keep its row and expiration
+        // until the new attempt has checked it.
+        const reusable =
+          organizationId && connector.listAccountsBeforeSignIn
+            ? undefined
+            : pickReusableConnection(existing);
         let displayName = input.displayName;
         if (organizationId) {
           // Deletion takes this lock before placing its claim and discovering providers.
@@ -304,7 +320,12 @@ export async function beginConnection(
           const names = new Set(
             (
               await tx.connection.findMany({
-                where: { organizationId, status: { not: "revoked" } },
+                // The row about to be reused must not take its own name away.
+                where: {
+                  organizationId,
+                  status: { not: "revoked" },
+                  ...(reusable ? { id: { not: reusable.id } } : {}),
+                },
                 select: { displayName: true },
               })
             ).map((row) => row.displayName.toLowerCase()),
@@ -313,12 +334,6 @@ export async function beginConnection(
             displayName = connectionLabelFrom(input.displayName, input.provider, ` ${number}`);
           }
         }
-        // A revoked hosted link may still be live. Keep its row and expiration
-        // until the new attempt has checked it.
-        const reusable =
-          organizationId && connector.listAccountsBeforeSignIn
-            ? undefined
-            : pickReusableConnection(existing);
         if (reusable) {
           return tx.connection.update({
             where: { id: reusable.id },
@@ -492,6 +507,7 @@ export async function beginConnection(
           },
         });
         if (updated.count > 0) {
+          await allowConnectedTool(tx, context.actor, [spaceToolKey("app", input.provider)]);
           if (replaced)
             await deps.jobs.enqueueIn(tx, connectionCleanupJob(replaced, cleanupBackupAt()));
           return true;
